@@ -40,6 +40,7 @@ local function fake(o)
     local s = {
         _cursor = o.cursor or 1, _cursor_idx = o.cursor_idx,
         _spineTotalPages = function() return o.spine_pages end,
+        _pageEstimateView = function(_s, v) return v end,
         _syncPageFromCursor = function() calls[#calls + 1] = "sync" end,
         _spineUpdateBookCounts = function() calls[#calls + 1] = "counts" end,
     }
@@ -109,7 +110,7 @@ end)
 
 -- ── both callers use them, in the order the clamp needs ────────────────────
 
-for _i, fname in ipairs({ "_rebuild", "_swapShelvesInPlace" }) do
+for _i, fname in ipairs({ "_rebuild", "_pageCompose" }) do
     t.test(fname .. " notes totals, clamps, then takes the page", function()
         local _a, b = method(fname)
         local note  = b:find("self:_noteFetchTotals(all_items, _total_hint, VIEW_SIZE)", 1, true)

@@ -105,8 +105,8 @@ end)
 t.test("saveDeferred writes in memory and bumps generation without flushing", function()
     local g0 = Store.generation()
     local f0 = flush_count
-    Store.saveDeferred("active_cursor", 9)
-    eq(lua_store.active_cursor, 9)
+    Store.saveDeferred("bookshelf_rows", 9)
+    eq(lua_store.bookshelf_rows, 9)
     assert(Store.generation() == g0 + 1, "generation did not advance on saveDeferred")
     assert(flush_count == f0, "saveDeferred should not flush")
 end)
@@ -252,6 +252,32 @@ t.test("bookshelf's status-line code reads bookshelf's own settings", function()
             and not src:find("showInReader(G_reader_settings)", 1, true)
             and not src:find("G_reader_settings:readSetting(Regions.SETTINGS_KEY)", 1, true), f .. " still uses KOReader's settings file")
     end
+end)
+
+t.test("a key's store is worked out once, not on every read", function()
+    -- Every read asked which file the key lives in (some 1,200-1,500 reads a
+    -- page turn on the rig with a PW5's settings), and the micromodule_ test
+    -- cut a new string from the key each time.
+    lua_store = { migrated = true, reader_keys_moved = true, chip_font_scale = 120 }
+    local S = loadStore()
+    eq(S.read("chip_font_scale"), 120)
+    local real_sub, cuts = string.sub, 0
+    string.sub = function(...) cuts = cuts + 1; return real_sub(...) end
+    local ok, err = pcall(function()
+        for _i = 1, 500 do
+            S.read("chip_font_scale")
+            S.isTrue("chip_flex_widths")
+            S.nilOrTrue("manga_detect")
+        end
+    end)
+    string.sub = real_sub
+    assert(ok, err)
+    assert(cuts <= 3, "the key's name was tested again on reads: " .. cuts)
+    -- and still routed where it was
+    S.save("micromodule_quote_x", 1)
+    eq(S.read("micromodule_quote_x"), 1)
+    eq(lua_store.micromodule_quote_x, nil, "a micromodule_ key went to the main file")
+    eq(S.read("chip_font_scale"), 120)
 end)
 
 t.done()

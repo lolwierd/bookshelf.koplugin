@@ -1137,7 +1137,7 @@ function M.collageBB(filepaths, width, height)
                 end
                 sources[i] = from or "none"
                 if not src then return end
-                local scaled = src:scale(cell.w, cell.h)
+                local scaled = require("lib/bookshelf_scale").cover(src, cell.w, cell.h)
                 -- Image contrast: a cached cover is boosted already; a file or
                 -- a fresh decode is not, so its copy is boosted here and every
                 -- tile matches. The collage is marked boosted below.
@@ -1247,7 +1247,7 @@ function M.collageBB(filepaths, width, height)
             for q = 1, 4 do
                 if not filled[q] then
                     local cell = quarters[q]
-                    local band = strip:scale(cell.w, height)
+                    local band = require("lib/bookshelf_scale").nearest(strip, cell.w, height)
                     if band then
                         out:blitFrom(band, cell.x, cell.y, 0, cell.y,
                                      cell.w, cell.h)

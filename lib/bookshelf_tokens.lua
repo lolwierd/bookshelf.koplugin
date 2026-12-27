@@ -8,6 +8,7 @@
 -- (issue #129). i18n is initialised before plugins load, so the locale
 -- is set by the time this module is required.
 local _ = require("lib/bookshelf_i18n").gettext
+local N_ = require("lib/bookshelf_plural").ngettext
 -- The inline style vocabulary ([b] / [i] / [font=] / [size=]). Owned by its
 -- own module because the RENDERER needs to split a line on it; needed here
 -- because everything that transforms or previews a template has to know which
@@ -88,6 +89,7 @@ Tokens.CATALOGUE = {
     { category = "Book",     token = "%calibre{name}",     description = _("A calibre column by name, like %calibre{pubdate} or a custom column; dates show the year (needs Read calibre metadata.calibre, except a book's pubdate in an OPDS catalog)") },
     { category = "Book",     token = "%size",             description = _("File size on disk") },
     { category = "Book",     token = "%published",        description = _("Publication year, from calibre, the OPDS catalog or the book file") },
+    { category = "Book",     token = "%published{format}", description = _("Publication date in your own layout, like %published{%d %B %Y}; shows less when the book's date has no month or day") },
     { category = "Book",     token = "%added",            description = _("Date added (the file's own date)") },
     { category = "Book",     token = "%description",      description = _("Book blurb (HTML stripped)") },
     { category = "Book",     token = "%quote",            description = _("A random highlight from this book") },
@@ -108,6 +110,7 @@ Tokens.CATALOGUE = {
     { category = "Progress", token = "%speed",            description = _("Speed in pages/hour (statistics)") },
     { category = "Progress", token = "%opened",           description = _("Date this book was last opened") },
     { category = "Progress", token = "%books_read",       description = _("How many books in your whole library are marked Finished") },
+    { category = "Progress", token = "%books_unread",     description = _("How many books in your whole library are unread") },
     { category = "Progress", token = "%books_started",    description = _("How many books have any reading time recorded (statistics)") },
     { category = "Time",     token = "%time_12h",         description = _("Time (12-hour)") },
     { category = "Time",     token = "%time_24h",         description = _("Time (24-hour)") },
@@ -425,14 +428,25 @@ Tokens.expanders.hardcover_rating = function(book)
     return string.format("%.1f", r):gsub("%.0$", "")
 end
 
+-- halfStars(rating) -> the rating rounded to the nearest half star, 0-5:
+-- under .25 rounds down, .25 to .74 is a half, .75 and up a whole star
+-- (maintainer: 3.9 showed three and a half, 3.4 showed three). Shared by
+-- the %hardcover_stars token and the top panel's Hardcover stars.
+function Tokens.halfStars(rating)
+    local r = tonumber(rating)
+    if not r then return nil end
+    if r > 5 then r = 5 elseif r < 0 then r = 0 end
+    return math.floor(r * 2 + 0.5) / 2
+end
+
 -- Build a five-glyph star row (full / half / empty) for a numeric rating
 -- in 0-5. Used by the %hardcover_stars token (Hardcover ratings are
 -- inherently fractional). Returns "" for a missing/zero rating so the token
 -- can gate its display. User ratings do NOT use this -- they stay integer.
 function Tokens.starString(rating)
-    local r = tonumber(rating)
-    if not r or r <= 0 then return "" end
-    if r > 5 then r = 5 end
+    local raw = tonumber(rating)
+    if not raw or raw <= 0 then return "" end
+    local r = Tokens.halfStars(raw)
     local whole = math.floor(r)
     local out = {}
     for i = 1, 5 do
@@ -666,7 +680,10 @@ function Tokens.reviewsHtml(payload)
     -- rows below still use the HTML star glyphs (Tokens.starString).
     local reviews = type(payload.reviews) == "table" and payload.reviews or {}
     if #reviews == 0 then
-        out[#out + 1] = "<p>No non-spoiler reviews found.</p>"
+        -- empty_text: the caller's own reason for the empty list.
+        local why = type(payload.empty_text) == "string" and payload.empty_text ~= ""
+            and _escHtml(payload.empty_text) or "No non-spoiler reviews found."
+        out[#out + 1] = "<p>" .. why .. "</p>"
         return table.concat(out, "\n")
     end
 
@@ -688,7 +705,7 @@ function Tokens.reviewsHtml(payload)
         if d then byline[#byline + 1] = "<i>" .. _escHtml(d) .. "</i>" end
         if tonumber(review.likes_count) and tonumber(review.likes_count) > 0 then
             local n = tonumber(review.likes_count)
-            byline[#byline + 1] = (n == 1) and _("1 like") or string.format(_("%d likes"), n)
+            byline[#byline + 1] = string.format(N_("%d like", "%d likes", n), n)
         end
         out[#out + 1] = '<p class="byline">' .. table.concat(byline, " \xC2\xB7 ") .. "</p>"
         local body = Tokens.sanitiseReviewHtml(review.text or "")
@@ -748,6 +765,11 @@ function Tokens.autoLinkReportHtml(data)
         summary[#summary + 1] = string.format("Errors %d", data.errors)
     end
     out[#out + 1] = '<p class="rating">' .. table.concat(summary, DOT) .. "</p>"
+    -- data.why: the reason a pass ended by itself (no connection, the day's
+    -- Hardcover budget spent), in the caller's words.
+    if type(data.why) == "string" and data.why ~= "" then
+        out[#out + 1] = "<p>" .. _escHtml(data.why) .. "</p>"
+    end
 
     -- Linked: one line per book, local name -> matched Hardcover title/author.
     out[#out + 1] = "<hr/>"
@@ -800,6 +822,7 @@ end
 --   calibre   {{name=,pages=},...} -- from a Calibre custom column
 --   publisher {{name=,pages=},...}
 --   hardcover {{name=,pages=},...}
+--   stable    {{name=,pages=},...} -- KOReader's Characters per page default
 --   rendered  {{name=,pages=},...}
 --   failed    {name,...}
 --   remaining number       -- unprocessed (cancelled / render skipped)
@@ -814,6 +837,7 @@ function Tokens.pageCountReportHtml(data)
     local calibre   = list(data.calibre)
     local publisher = list(data.publisher)
     local hardcover = list(data.hardcover)
+    local stable    = list(data.stable)
     local rendered  = list(data.rendered)
     local failed    = list(data.failed)
     local out = {}
@@ -838,6 +862,9 @@ function Tokens.pageCountReportHtml(data)
     summary[#summary + 1] = string.format("Filename %d", #filename)
     summary[#summary + 1] = string.format("Publisher %d", #publisher)
     summary[#summary + 1] = string.format("Hardcover %d", #hardcover)
+    if #stable > 0 then
+        summary[#summary + 1] = string.format("Characters per page %d", #stable)
+    end
     summary[#summary + 1] = string.format("Paginated %d", #rendered)
     if #calibre > 0 then
         summary[#summary + 1] = string.format("Calibre %d", #calibre)
@@ -874,6 +901,7 @@ function Tokens.pageCountReportHtml(data)
     end
     section("Publisher page numbers", publisher, true)
     section("Hardcover editions", hardcover, true)
+    section("Counted at KOReader's characters per page", stable, true)
     section("Paginated at your reading settings", rendered, true)
     section("From your Calibre column", calibre, true)
     section("Counted from the filename", filename, false)
@@ -893,6 +921,11 @@ local function pct(v) return string.format("%d%%", math.floor((v or 0) * 100 + 0
 -- status line, which passes it.
 Tokens.expanders.books_read = function(_b, s)
     return (s and s.books_read) and tostring(s.books_read) or ""
+end
+
+-- %books_unread: how many books in the WHOLE library are unread (#652).
+Tokens.expanders.books_unread = function(_b, s)
+    return (s and s.books_unread) and tostring(s.books_unread) or ""
 end
 
 -- %books_started: the statistics plugin's own number -- books with any
@@ -1443,6 +1476,20 @@ local function expandDatetimeBraces(format, state)
     end))
 end
 
+-- %published{format}: the publication date %published resolves, in a
+-- strftime-style layout (lib/bookshelf_pubdate_format; not os.date, which
+-- cannot reach before 1901 on a Kindle). Runs before the name loop, which
+-- would otherwise take "%published" and strand the braces.
+local function expandPublishedBraces(text, book)
+    if not text:find("%published{", 1, true) then return text end
+    return (text:gsub("%%published{(.-)}", function(spec)
+        if not book then return "" end
+        local ok, Published = pcall(require, "lib/bookshelf_published")
+        local date = ok and Published.info and Published.info(book) or nil
+        return require("lib/bookshelf_pubdate_format").format(date, spec)
+    end))
+end
+
 -- %<token> delimited wrapping (ported from bookends #92 for #348 parity).
 --
 -- The expander loop below matches literal names longest-first with NO word
@@ -1475,10 +1522,15 @@ function Tokens.expand(format, book, state)
     -- single :find pays off vs the full conditional + datetime + 30-
     -- token gsub pipeline below. Cheap (~0.5µs) when there ARE tokens.
     if not format:find("[%%[{]") then return format end
+    -- "#%series_num" reads "Vol. 4" / "Ch. 153" for a MangaDex book.
+    if book and format:find("#%series_num", 1, true) then
+        format = require("lib/bookshelf_series_badge").template(format, book)
+    end
     local result = expandWrappedTokens(format)
     result = expandDatetimeBraces(result, state)
     result = expandConditionals(result, book, state)
     result = Tokens.expandCalibreBraces(result, book)
+    result = expandPublishedBraces(result, book)
     local names = tokenNamesByLengthDesc()
     for _i, name in ipairs(names) do
         -- Only rewrite the string for a token the template actually contains.

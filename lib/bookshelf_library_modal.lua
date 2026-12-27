@@ -179,10 +179,12 @@ function LibraryModal:onCloseWidget()
     if input and input.isKeyboardVisible and input:isKeyboardVisible() then
         input:onCloseKeyboard()
     end
+    -- Ghostbusters (Anti-ghosting): a flash of where it was.
+    local Ghost = require("lib/bookshelf_anti_ghost")
     if self.config and self.config.over and self._shown_rect then
-        UIManager:setDirty("all", "ui", Geom:new(self._shown_rect))
+        Ghost.dirty("all", "ui", Geom:new(self._shown_rect), UIManager)
     else
-        UIManager:setDirty("all", "ui")
+        Ghost.dirty("all", "ui", nil, UIManager)
     end
     -- config.on_closed: the caller's once-per-close hook, however the modal
     -- was closed (a footer button, the title's X, Back).
@@ -288,34 +290,44 @@ function LibraryModal:_stripPos()
     return row[self._strip_col]
 end
 
-function LibraryModal:onGridFocusLeft()
+-- _keySide(dir) -> the step along the row the keys are on that goes dir (1
+-- right, -1 left) on screen: the other way where a right-to-left UI drew it
+-- mirrored. The grid's rows are; a strip's or a footer's is read off where
+-- its ends were painted, as some of theirs are not.
+function LibraryModal:_keySide(dir)
+    local row
     if self._focus_zone == "strip" then
-        self._strip_col = (self._strip_col or 1) - 1
-        self:_stripPos(); self:refresh()
-        return true
-    end
-    if self:_revealFocus() then return true end
-    if self._focus_zone == "footer" then
-        self._footer_col = self:_clampFooterCol(self._footer_row or 1, (self._footer_col or 1) - 1)
-        self:refresh()
+        row = self._strip_layout and self._strip_layout[self._strip_row or 1]
+    elseif self._focus_zone == "footer" then
+        row = self._footer_layout and self._footer_layout[self._footer_row or 1]
     else
-        self:_gridNav(-1)
+        return require("ui/bidi").mirroredUILayout() and -dir or dir
     end
-    return true
+    local a, b = row and row[1], row and row[#row]
+    a, b = a and a.dimen, b and b.dimen
+    return a and b and a.x and b.x and a.x > b.x and -dir or dir
+end
+
+function LibraryModal:onGridFocusLeft()
+    return self:_gridSide(self:_keySide(-1))
 end
 
 function LibraryModal:onGridFocusRight()
+    return self:_gridSide(self:_keySide(1))
+end
+
+function LibraryModal:_gridSide(by)
     if self._focus_zone == "strip" then
-        self._strip_col = (self._strip_col or 1) + 1
+        self._strip_col = (self._strip_col or 1) + by
         self:_stripPos(); self:refresh()
         return true
     end
     if self:_revealFocus() then return true end
     if self._focus_zone == "footer" then
-        self._footer_col = self:_clampFooterCol(self._footer_row or 1, (self._footer_col or 1) + 1)
+        self._footer_col = self:_clampFooterCol(self._footer_row or 1, (self._footer_col or 1) + by)
         self:refresh()
     else
-        self:_gridNav(1)
+        self:_gridNav(by)
     end
     return true
 end
@@ -478,6 +490,19 @@ function LibraryModal.rowsForShare(share)
     return math.max(2, math.floor(Screen:getHeight() * share / unit))
 end
 
+-- overY(over, h, screen_h) -> the top of a page of a menu h tall. At the
+-- menu's top, as the shelf editor's pages (they fit inside it). With
+-- over.centre (a page dialog: short, mid-screen) a page taller than the
+-- menu is centred on the screen instead, as far as it still covers the
+-- menu, and never above the screen's top (maintainer, PW5: the Hardcover
+-- list ran from the menu's top to the foot of the screen).
+function LibraryModal.overY(over, h, screen_h)
+    if not over.centre or h <= (over.h or 0) then return over.y end
+    local y = math.floor((screen_h - h) / 2)
+    y = math.min(over.y, math.max(over.y + over.h - h, y))
+    return math.max(0, y)
+end
+
 function LibraryModal:_buildFrame()
     local Screen = Device.screen
     -- Modal width: 85% of screen. Less wide than the 90% it was — visible
@@ -521,7 +546,9 @@ function LibraryModal:_buildFrame()
         -- Where the menu underneath is, not centred.
         local holder = WidgetContainer:new{
             dimen = Geom:new{ w = Screen:getWidth(), h = Screen:getHeight() }, self.frame }
-        function holder:paintTo(bb) frame:paintTo(bb, over.x, over.y) end
+        function holder:paintTo(bb)
+            frame:paintTo(bb, over.x, LibraryModal.overY(over, frame:getSize().h, Screen:getHeight()))
+        end
         self[1] = holder
     else
         self[1] = CenterContainer:new{
@@ -839,9 +866,21 @@ function LibraryModal:_renderSearchInput(content_width)
         -- search row from the segmented (square) chip strip below. The
         -- inner FrameContainer is what InputText renders the border
         -- through (inputtext.lua:569), so set radius there before paint.
-        input._frame_textwidget.radius = PopupKit.RADIUS
-        -- It sits on the grey strip: a white field.
-        input._frame_textwidget.background = Blitbuffer.COLOR_WHITE
+        -- It sits on the grey strip: a white field. InputText builds a new
+        -- frame on every keystroke (initTextBox), so set both again after
+        -- each: once only, typing left the field square with the grey
+        -- strip round a white text box.
+        local function styleField(this)
+            this._frame_textwidget.radius = PopupKit.RADIUS
+            this._frame_textwidget.background = Blitbuffer.COLOR_WHITE
+        end
+        local orig_initTextBox = input.initTextBox
+        input.initTextBox = function(this, ...)
+            local r = orig_initTextBox(this, ...)
+            styleField(this)
+            return r
+        end
+        styleField(input)
     else
         local desired = self.search_query or ""
         if self._search_input:getText() ~= desired then
@@ -936,7 +975,7 @@ function LibraryModal:_renderChipStrip(content_width)
             strip = HorizontalGroup:new{ align = "center", strip,
                 HorizontalSpan:new{ width = status_gap },
                 TextWidget:new{ text = status_text, face = status_face,
-                    max_width = status_max, fgcolor = require("lib/bookshelf_popup_kit").DIM_ON_GREY } }
+                    max_width = status_max, fgcolor = require("lib/bookshelf_popup_kit").DIM } }
         end
     end
     return strip
@@ -1171,12 +1210,14 @@ function LibraryModal:_renderGridArea(content_width, area_height)
         local focused = modal._focus_zone == "grid" and modal._dpad_idx ~= nil and idx == modal._dpad_idx
         local cell_widget = modal.config.cell_renderer(item, Geom:new{ w = cell_w, h = cell_h }, focused)
         if focused then
-            -- The kit's focus ring, inverted inside the card's edge at its
-            -- corner: a heavy outline round it read as the card in use.
+            -- The kit's cursor: a card's black line (Kit.focusCard), else its
+            -- ring, inverted inside the edge at its corner: a heavy outline
+            -- round it read as the card in use.
             local inner = cell_widget
             cell_widget = WidgetContainer:new{ dimen = Geom:new{ w = cell_w, h = cell_h }, inner }
             function cell_widget:paintTo(bb, x, y)
                 inner:paintTo(bb, x, y)
+                if PopupKit.focusCard(inner, bb) then return end
                 local sz = inner:getSize()
                 PopupKit.invertRing(bb, x, y, sz.w, sz.h, PopupKit.focusWidth(), PopupKit.RADIUS)
             end
@@ -1372,7 +1413,8 @@ function LibraryModal:_repaintIfResized(old)
     local Screen = Device.screen
     local at = self._over_rect
     self._shown_rect = { x = at and at.x or math.floor((Screen:getWidth() - size.w) / 2),
-                         y = at and at.y or math.floor((Screen:getHeight() - size.h) / 2),
+                         y = at and LibraryModal.overY(at, size.h, Screen:getHeight())
+                             or math.floor((Screen:getHeight() - size.h) / 2),
                          w = size.w, h = size.h }
     if not old or (size.w == old.w and size.h == old.h) then return end
     self.frame.dimen = nil
@@ -1396,6 +1438,21 @@ function LibraryModal:onSwipePrevPage()
         self:refresh()
     end
     return true
+end
+
+-- A page button turns the picker's pages (GestureZones.takePageKey), the
+-- keys' cursor going along: left on the page before, it was out of sight and
+-- the next arrow went back there.
+function LibraryModal:onPageKey(dir)
+    local to = (self.page or 1) + dir
+    if to < 1 or to > (self._total_pages or 1) then return end
+    if self._dpad_idx ~= nil then
+        local total = self.config.item_count and self.config.item_count() or 0
+        local idx = self._dpad_idx + dir * self:_cellsPerPage(self.content_w)
+        self._dpad_idx = math.max(1, math.min(total, idx))
+    end
+    self.page = to
+    self:refresh()
 end
 
 function LibraryModal:refresh()

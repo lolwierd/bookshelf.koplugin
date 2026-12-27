@@ -46,11 +46,60 @@ end
 -- Rule order: Wi-Fi off beats everything and returns nil (don't schedule);
 -- otherwise covered beats idle; otherwise idle-for-a-while beats active; the
 -- default is the active interval.
+--
+-- st.second (0..59, the clock's seconds now): the IDLE tick lands on the
+-- minute. The shelf's status clock already wakes on the minute, and a poll
+-- sixty seconds from wherever it last ran woke the device a second time
+-- each minute, at its own phase: on a Kobo that cuts the standby between
+-- into two short sleeps where one wake does both jobs. nil keeps the plain
+-- interval.
 function M.nextInterval(st)
     if st.wifi_on == false then return nil end
     if st.covered then return M.COVERED_INTERVAL_S end
-    if (st.idle_s or 0) >= M.IDLE_AFTER_S then return M.IDLE_INTERVAL_S end
+    if (st.idle_s or 0) >= M.IDLE_AFTER_S then
+        local sec = st.second
+        if type(sec) == "number" and sec >= 0 and sec < 60 and M.IDLE_INTERVAL_S == 60 then
+            local to_minute = 60 - math.floor(sec)
+            -- right on the boundary (or a second short of it): the next one
+            return to_minute > 1 and to_minute or to_minute + 60
+        end
+        return M.IDLE_INTERVAL_S
+    end
     return M.ACTIVE_INTERVAL_S
+end
+
+-- How many of the home folder's own subfolders the poll watches. Counted in
+-- watched folders: it used to count every entry, books included, so a home
+-- folder with a few hundred loose books (a Kindle's documents folder) left
+-- the folders after them unwatched, and a book landing in one never showed.
+M.MAX_WATCHED_DIRS = 200
+
+-- watchesName(name) -> false for an entry that never holds a new book: "."
+-- and "..", hidden names, and a book's sidecar folder (.sdr). A sidecar was
+-- watched too, and saving a book's place moves its mtime: back on the shelf
+-- after reading, the poll saw a change and walked the library again.
+function M.watchesName(name)
+    if type(name) ~= "string" or name == "" or name:sub(1, 1) == "." then return false end
+    return name:sub(-4):lower() ~= ".sdr"
+end
+
+-- topDirs(home, names, mtime_of) -> { [path] = mtime } for the home folder's
+-- subfolders the poll watches. names: an iterator of the folder's entries;
+-- mtime_of(path) -> the entry's mtime when it is a directory, else nil.
+function M.topDirs(home, names, mtime_of)
+    local out, n = {}, 0
+    for name in names do
+        if M.watchesName(name) then
+            local path = home .. "/" .. name
+            local m = mtime_of(path)
+            if m then
+                n = n + 1
+                if n > M.MAX_WATCHED_DIRS then break end
+                out[path] = m
+            end
+        end
+    end
+    return out
 end
 
 -- The stock download destination (opdsbrowser.lua:1204, cloudstorage, news):

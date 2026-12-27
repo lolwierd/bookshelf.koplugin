@@ -28,6 +28,20 @@
 --   * is_doc_only = false — plugin loads in both FileManager and Reader contexts,
 --     which is required so the close-document hook fires inside the Reader.
 
+-- Before the caches are read: a start that never settled (froze, crashed)
+-- has them cleared now (lib/bookshelf_start_guard, issue 621).
+pcall(function() require("lib/bookshelf_start_guard").arm() end)
+-- Before any module of ours: they load from compiled bytecode kept on the
+-- device (lib/bookshelf_bytecode), not parsed from source on every start.
+-- Unless that is switched off (Performance tweaks, or by the start guard).
+pcall(function()
+    if require("lib/bookshelf_start_guard").bytecodeOn() then
+        require("lib/bookshelf_bytecode").install()
+        -- New copies wait for the shelf to be on screen (Bookshelf:init).
+        require("lib/bookshelf_bytecode").hold()
+    end
+end)
+
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
 -- First of all: a KOReader older than Bookshelf needs gets a stub plugin that
 -- says so, instead of a crash somewhere in what follows.
@@ -40,6 +54,7 @@ end
 require("lib/bookshelf_storage_move").run()
 local BookshelfSettings = require("lib/bookshelf_settings_store")
 local UIManager       = require("ui/uimanager")
+pcall(function() require("lib/bookshelf_start_guard").watchQuit(UIManager) end)
 local logger          = require("logger")
 local _               = require("lib/bookshelf_i18n").gettext
 local T               = require("ffi/util").template
@@ -58,7 +73,7 @@ local Bookshelf = WidgetContainer:extend{
 -- action, which probes addToMainMenu and hosts these in this order.
 -- Display order, banded with separators (set on the last item of each band in
 -- addToMainMenu): actions (Open) | customise (Shelf size, Chips) | configure
--- (Hardcover, Settings) | meta (Updates, About). The reader's own look
+-- (Online tools, Settings) | meta (Updates, About). The reader's own look
 -- joined the customise band in 5.1: it is what a reader changes to make the
 -- shelf look like theirs, and it was buried two levels down under Settings. The detail-view editor and
 -- collection manager moved under Settings in 4.0, and the selection-mode
@@ -71,7 +86,7 @@ Bookshelf.MENU_ORDER = {
     "bookshelf_shelf_size",
     "bookshelf_shelf_tabs",
     "bookshelf_theme",
-    "bookshelf_hardcover",
+    "bookshelf_online",
     "bookshelf_settings",
     "bookshelf_updates",
     "bookshelf_about",
@@ -85,6 +100,11 @@ Bookshelf.MENU_ORDER = {
 function Bookshelf:showColorPicker(...)
     require("lib/bookshelf_color_palette").attach(Bookshelf)
     return Bookshelf.showColorPicker(self, ...)
+end
+-- The pair picker's, the same way: it may be a session's first picker.
+function Bookshelf:showColorPairPicker(...)
+    require("lib/bookshelf_color_palette").attach(Bookshelf)
+    return Bookshelf.showColorPairPicker(self, ...)
 end
 
 -- Tracks the live BookshelfWidget singleton across plugin instances. Two
@@ -387,6 +407,9 @@ function Bookshelf:init()
     _installScreensaverHostFallback()
     -- KOReader's menu closes over the shelf without a full-screen flash.
     pcall(function() require("lib/bookshelf_menu_close_refresh").install() end)
+    -- KOReader's own dialogs over the shelf: Ghostbusters' full refresh as
+    -- they close (lib/bookshelf_dialog_close_refresh).
+    pcall(function() require("lib/bookshelf_dialog_close_refresh").install() end)
     -- The panel's night-mode inversion flag is kernel-side and outlives the
     -- KOReader process, but Device:init() only ever sets it, never clears it.
     -- A session that ended without Device:exit() can therefore leave the
@@ -414,6 +437,11 @@ function Bookshelf:init()
     -- applied-theme record is turned into the new keys, once, before any
     -- menu or shelf reads them (bookshelf_theme_pack.migrate).
     pcall(function() require("lib/bookshelf_theme_pack").migrate() end)
+    -- Android: keep the cached covers and pack art out of the gallery and
+    -- every app's photo picker (lib/bookshelf_paths). The fresh-install check
+    -- looks for settings.lua alone, so the file this adds beside it is not
+    -- taken for a settings file.
+    pcall(function() require("lib/bookshelf_paths").hideFromGallery() end)
 
     -- Version marker, written every init. v5 is the FIRST build that
     -- writes it, which makes it the upgrade detector: settings present
@@ -492,6 +520,8 @@ function Bookshelf:init()
     -- menu_items yet — but ReaderMenu:init populates them synchronously
     -- during registerModule, before plugins load, so it's safe here.
     self:_wireFastFileBrowserTab()
+    -- File browser context: the "previous book" opens (issue 617).
+    self:_wirePreviousBookOpen()
 
     -- Re-assert ownership of that callback AFTER the reader is shown.
     -- Another home-screen-replacement plugin can wrap the same
@@ -504,6 +534,11 @@ function Bookshelf:init()
     -- writer. With no competing plugin this is a harmless re-install of our
     -- own callback. Reader context only (self.ui.document set); a no-op in FM.
     if self.ui and self.ui.document then
+        -- Issue 610: this runs inside ReaderUI:init, with input off for the
+        -- load. Taps made meanwhile wait unread in the kernel's queue, and on
+        -- a slow device KOReader lifts the guard before reading them, so
+        -- they turned pages. Drop them when the guard lifts.
+        pcall(function() require("lib/bookshelf_input_guard").arm() end)
         UIManager:nextTick(function()
             self:_wireFastFileBrowserTab(true)
         end)
@@ -539,6 +574,32 @@ function Bookshelf:init()
         local ok, StaleSweep = pcall(require, "lib/bookshelf_stale_sweep")
         if ok and StaleSweep then
             pcall(function() StaleSweep:run() end)
+        end
+    end)
+
+    -- The compiled copies this start made (all of them, after an install or
+    -- an update) go to disk now, a few at a time so nothing waits for them.
+    afterFirstPaint(3, function()
+        pcall(function() require("lib/bookshelf_bytecode").release(function(fn)
+            UIManager:scheduleIn(0.1, fn)
+        end) end)
+    end)
+
+    -- The start got through: well after the first paint, since the freeze
+    -- in issue 621 came once the shelf was on screen (lib/bookshelf_start_guard).
+    afterFirstPaint(20, function()
+        pcall(function() require("lib/bookshelf_start_guard").settle() end)
+    end)
+    -- Once, after the guard switched the compiled copies off: say why, and
+    -- where to turn them back on.
+    afterFirstPaint(1, function()
+        local ok, told = pcall(function() return require("lib/bookshelf_start_guard").takeNotice() end)
+        if ok and told then
+            UIManager:show(require("ui/widget/infomessage"):new{
+                text = _("Bookshelf had trouble starting twice in a short time, so it no longer keeps "
+                    .. "a compiled copy of its code. Starting may take a little longer. To turn it "
+                    .. "back on: Settings > Advanced > Performance tweaks > Compiled code cache."),
+            })
         end
     end)
 
@@ -884,7 +945,7 @@ function Bookshelf:buildMenuItems(menu_items)
 
     menu_items.bookshelf_shelf_tabs = {
         text                = MenuIcons.label(MenuIcons.SHELVES,
-                                  _("Edit shelves\xE2\x80\xA6")),
+                                  _("Edit shelf menu\xE2\x80\xA6")),
         sub_item_table_func = function()
             S._bw = _live_widget
             return S:_tabsMenuItems()
@@ -920,24 +981,17 @@ function Bookshelf:buildMenuItems(menu_items)
         end,
     }
 
-    -- Hardcover enrichment, promoted from Settings to the top level (below
-    -- Manage collections). Only shown while the Hardcover plugin is live
-    -- (installed and enabled); uninstalling/disabling it hides the menu and
-    -- reverts all Hardcover data to native. Defined conditionally rather than
-    -- greyed out -- the order list keeps its slot and KOMenu skips a missing key.
-    do
-        local ok_hc, HC = pcall(require, "lib/bookshelf_hardcover")
-        if ok_hc and HC and HC.isAvailable and HC.isAvailable() then
-            menu_items.bookshelf_hardcover = {
-                text                = MenuIcons.label(MenuIcons.HARDCOVER,
-                                          _("Hardcover enrichment")),
-                sub_item_table_func = function()
-                    S._bw = _live_widget
-                    return S:_hardcoverSubItems()
-                end,
-            }
-        end
-    end
+    -- Online tools: everything that goes online, each only when chosen
+    -- (lib/bookshelf_online_menu): Hardcover (it was the top-level
+    -- "Hardcover enrichment"), MangaDex, the theme pack upload page, author
+    -- photos and the Search online sources.
+    menu_items.bookshelf_online = {
+        text                = MenuIcons.label(MenuIcons.ONLINE, _("Online tools")),
+        sub_item_table_func = function()
+            S._bw = _live_widget
+            return require("lib/bookshelf_online_menu").items(S)
+        end,
+    }
 
     menu_items.bookshelf_settings = {
         text                = MenuIcons.label(MenuIcons.SETTINGS, _("Settings")),
@@ -945,7 +999,7 @@ function Bookshelf:buildMenuItems(menu_items)
             S._bw = _live_widget
             return S:_settingsSubItems()
         end,
-        -- End the configure band (Hardcover, Settings) before Updates / About.
+        -- End the configure band (Online tools, Settings) before Updates / About.
         separator = true,
     }
 
@@ -1029,6 +1083,24 @@ function Bookshelf:show()
         end
     end
     if self._widget then
+        -- On the stack but under something -- the file browser a book's
+        -- close left above it (since issue 422 the shelf survives the close)
+        -- -- it is raised: whoever calls show() wants the shelf seen. Our own
+        -- routes pair _raiseInPlace() with show() already; a caller from
+        -- outside could not know to (Simple UI's "Plugin: Bookshelf" quick
+        -- action, Reddit 2026-11-30: it got Simple UI's library). Never over
+        -- an active book, which the shelf sits under on purpose (#82); a
+        -- PARKED reader sits below the shelf and is no bar.
+        -- Under a FULL-SCREEN widget only: a popup open over the shelf is not
+        -- burying it, and raising would hide the popup behind the shelf.
+        do
+            if not Bookshelf._shelfIsFront(self.ui, self._widget) then
+                local ok_rui, ReaderUI = pcall(require, "apps/reader/readerui")
+                local reading = ok_rui and ReaderUI and ReaderUI.instance
+                    and not require("lib/bookshelf_reader_park").isParked()
+                if not reading then self:_raiseInPlace() end
+            end
+        end
         -- Already on the stack (probably underneath the Reader). Refresh data
         -- and request a repaint so freshly-closed books surface in Recent etc.
         -- Restore screen rotation saved before the reader opened — the reader
@@ -1293,6 +1365,14 @@ function Bookshelf:onDispatcherRegisterActions()
         title    = _("Bookshelf: shuffle ornaments"),
         general  = true,
     })
+    -- A new random pick of face-out books on the shelf on screen (issue 626),
+    -- as the shelf editor's Face out > Shuffle does.
+    Dispatcher:registerAction("bookshelf_shuffle_face_out", {
+        category = "none",
+        event    = "BookshelfShuffleFaceOut",
+        title    = _("Bookshelf: shuffle face-out books"),
+        general  = true,
+    })
     Dispatcher:registerAction("bookshelf_go_home", {
         category = "none",
         event    = "BookshelfGoHome",
@@ -1305,21 +1385,28 @@ end
 -- The reset happens BEFORE the show so the shelf's first paint is already at
 -- home -- resetting afterwards would flash the old drilldown first.
 function Bookshelf:onBookshelfGoHome()
+    -- Whether the reset below changed what the shelf shows.
+    local reset = false
     if _live_widget then
         -- A live widget (visible, parked, or sitting under the Reader) is the
         -- one that will be re-shown, so reset it directly.
+        -- Quietly: every route below rebuilds the shelf itself, and a refresh
+        -- queued now could land on the book page still on top.
         if _live_widget._drilldown_path and #_live_widget._drilldown_path > 0 then
-            _live_widget:_drillBackTo(0)
+            _live_widget:_drillBackTo(0, true)
+            reset = true
         end
         -- And out of any shelf of shelves, to the top-level shelf.
         if _live_widget.chip then
             local ok_tm, TabModel = pcall(require, "lib/bookshelf_tab_model")
             if ok_tm and TabModel and TabModel.rootOf then
-                _live_widget.chip = TabModel.rootOf(_live_widget.chip)
+                local root = TabModel.rootOf(_live_widget.chip)
+                if root ~= _live_widget.chip then reset = true end
+                _live_widget.chip = root
             end
         end
         _live_widget._pending_restore_drill = nil
-        _live_widget._cursor = 1
+        if _live_widget._goToItem then _live_widget:_goToItem(1) else _live_widget._cursor = 1 end
         if _live_widget._syncPageFromCursor then
             _live_widget:_syncPageFromCursor()
         end
@@ -1332,20 +1419,30 @@ function Bookshelf:onBookshelfGoHome()
     -- Hot parking: the shelf is already the visible layer over a parked
     -- reader, so the reset above is all that was needed.
     local Park = require("lib/bookshelf_reader_park")
+    -- The breadcrumb (a drill, a sub-shelf) becomes the shelf menu again:
+    -- Ghostbusters flashes it away below the hero, as the way back up by the
+    -- crumb does (_rebuildRefreshBelowHero, Anti-ghosting).
     if Park.isParked() then
-        if _live_widget then
-            _live_widget:_rebuild()
-            UIManager:setDirty(_live_widget, "ui")
-        end
+        if _live_widget then _live_widget:_rebuildRefreshBelowHero() end
         return true
     end
     -- In a book, or not currently showing: same route the open gesture uses
     -- (parks or closes the book, then shows the shelf).
     if (self.ui and self.ui.document) or not self:_isShowing() then
+        -- That show swaps the hero and the rows into the tree it finds and
+        -- never rebuilds the shelf menu, so after a reset the old breadcrumb
+        -- stayed painted over the top-level shelf; and the reset was not
+        -- saved, so a real close re-created the shelf from the saved drill.
+        -- Rebuild now, with no refresh (the book page is still on top), and
+        -- leave the tree stale so the show still brings the hero up to date
+        -- with the book being closed.
+        if reset and _live_widget then
+            _live_widget:_rebuild()
+            _live_widget._tree_fresh = nil
+        end
         self:_safeShow()
     elseif _live_widget then
-        _live_widget:_rebuild()
-        UIManager:setDirty(_live_widget, "ui")
+        _live_widget:_rebuildRefreshBelowHero()
     end
     return true
 end
@@ -1368,6 +1465,21 @@ end
 -- inside the reader). The caller can still queue a notification and
 -- forceRePaint; show() on the create path will land bookshelf on top
 -- naturally a tick later.
+-- _raiseSlot(stack) -> where a raised shelf goes in a window stack it has
+-- been taken out of: above every ordinary window, but under any modal one and
+-- any toast, the order UIManager:show keeps (toasts, then modals, then the
+-- rest). It used to go to the very top, so a show() while a lock screen was
+-- up (a lock screen's PIN pad is modal; issue 635) could put the shelf over
+-- it, and so could any modal dialog. A field, not a local: tests run it.
+function Bookshelf._raiseSlot(stack)
+    local pos = #stack + 1
+    for i = #stack, 1, -1 do
+        local w = stack[i] and stack[i].widget
+        if w and (w.toast or w.modal) then pos = i else break end
+    end
+    return pos
+end
+
 function Bookshelf:_raiseInPlace()
     if not _live_widget then return false end
     local stack = UIManager._window_stack
@@ -1383,10 +1495,8 @@ function Bookshelf:_raiseInPlace()
     -- Returning to the shelf from the reader: lift any issue #172 transition
     -- paint suppression, or the raise below would repaint nothing.
     _live_widget._suppress_transition_paint = false
-    if idx ~= #stack then
-        local entry = table.remove(stack, idx)
-        table.insert(stack, entry)
-    end
+    local entry = table.remove(stack, idx)
+    table.insert(stack, Bookshelf._raiseSlot(stack), entry)
     -- "ui" rather than "partial": on Colorsoft, "partial" of a full-
     -- screen region gets promoted to a full flash refresh by the EPDC
     -- driver. "ui" uses a smoother waveform that doesn't get promoted.
@@ -1491,16 +1601,6 @@ function Bookshelf:_safeShow()
     end)
 end
 
--- Wrap the reader-side filemanager tab callback so it routes through
--- bookshelf's path WHEN bookshelf is the user's live home (its widget is on
--- the stack — true when the book was opened from Bookshelf). For users in
--- plain FM, the FM tab should take them to plain FM, not bookshelf. This is
--- independent of the "Start with" restart setting (issue #98).
---
--- The default tab callback (readermenu.lua:47-54) inlines
--- onTapCloseMenu + onClose + showFileManager. We keep onTapCloseMenu
--- (otherwise the menu overlay lingers above the new layer) and replace
--- the rest based on whether Bookshelf is the live home.
 -- Persistent in-reader launcher button (opt-in via reader_launcher_button).
 -- Registers a ReaderView module that paints the hamburger into the reader frame
 -- (survives page turns, no e-ink ghosting -- the Bookends overlay mechanism),
@@ -1774,19 +1874,90 @@ function Bookshelf:_openReaderStartMenu()
     end
 end
 
--- re-wrap this same callback when the reader is shown — AFTER our init-time
--- wrap — routing the File-browser tab to its own home view. Re-asserting on
--- a post-show nextTick makes Bookshelf the deterministic last writer. See the
--- scheduling site in init().
+-- Route the reader's file browser tab back to Bookshelf when it is the
+-- live home, regardless of the "Start with" setting (issue #98). Keep
+-- onTapCloseMenu so the menu closes before the next screen appears.
+-- Another home screen plugin can replace the callback when the reader
+-- opens. init() passes force on the next tick to restore our wrapper.
 function Bookshelf:_wireFastFileBrowserTab(force)
     if not (self.ui and self.ui.document and self.ui.menu) then return end
     local menu_ref = self.ui.menu
+    local plugin = self
+    -- Newer KOReader (nightlies from October 2026) rebuilds the top-menu
+    -- buttons from getDefaultMenuButtons the first time the menu opens,
+    -- replacing the item wrapped below with a fresh one: the File browser tab
+    -- then went straight to the file browser (issue 617). Wrap each fresh
+    -- copy as it is made. Older KOReader has no such method; nothing to do.
+    if menu_ref.getDefaultMenuButtons and not rawget(menu_ref, "_bookshelf_defaults_hooked") then
+        menu_ref._bookshelf_defaults_hooked = true
+        local orig_defaults = menu_ref.getDefaultMenuButtons
+        menu_ref.getDefaultMenuButtons = function(m, ...)
+            local buttons = orig_defaults(m, ...)
+            if type(buttons) == "table" and type(buttons.filemanager) == "table" then
+                plugin:_wrapFileBrowserItem(menu_ref, buttons.filemanager)
+            end
+            return buttons
+        end
+    end
     if menu_ref._bookshelf_fm_tab_wrapped and not force then return end
     local items = menu_ref.menu_items
     if not (items and items.filemanager) then return end
+    self:_wrapFileBrowserItem(menu_ref, items.filemanager)
+    menu_ref._bookshelf_fm_tab_wrapped = true
+end
+
+-- KOReader's file browser opens the previous book from several places: the
+-- top menu's Reader icon (newer KOReader), the "Previous: ..." menu item and
+-- the "Open previous document" gesture. All of them call
+-- FileManager:onOpenLastDoc, which knows nothing of the shelf, so a book opened
+-- that way over the shelf closed back to the file browser instead (issue 617).
+-- When the shelf is what the user is looking at, open the book the shelf's
+-- way, so it is marked as opened from here (and a parked book is reused).
+-- Anywhere else, and for a missing file (KOReader's own message), KOReader's
+-- method runs unchanged.
+function Bookshelf:_wirePreviousBookOpen()
+    local fm = self.ui
+    if not fm or fm.document or type(fm.onOpenLastDoc) ~= "function" then return end
+    if rawget(fm, "_bookshelf_lastdoc_wrapped") then return end
+    fm._bookshelf_lastdoc_wrapped = true
+    local orig = fm.onOpenLastDoc
+    fm.onOpenLastDoc = function(fm_self, ...)
+        local w = _live_widget
+        local last = G_reader_settings:readSetting("lastfile")
+        if w and type(last) == "string" and Bookshelf._shelfIsFront(fm_self, w)
+                and require("libs/libkoreader-lfs").attributes(last, "mode") == "file" then
+            w:_openBook({ filepath = last }, nil, { no_effect = true })
+            return true
+        end
+        return orig(fm_self, ...)
+    end
+end
+
+-- True when the shelf is the full-screen layer on top: the topmost
+-- covers_fullscreen widget, not counting the file browser's own menu (its
+-- "Previous" item runs before the menu closes). False when the shelf is
+-- buried under another home screen or a reader. past_ours: look past a
+-- full-screen window of our own over it too (the full-screen modules), which
+-- closes with the shelf (lib/bookshelf_own_windows).
+function Bookshelf._shelfIsFront(fm, shelf, past_ours)
+    local stack = UIManager._window_stack
+    if not (stack and shelf) then return false end
+    local menu_container = fm and fm.menu and fm.menu.menu_container
+    for i = #stack, 1, -1 do
+        local w = stack[i].widget
+        if w == shelf then return true end
+        if w and w.covers_fullscreen and w ~= menu_container
+                and not (past_ours and require("lib/bookshelf_own_windows").isOurs(w)) then
+            return false
+        end
+    end
+    return false
+end
+
+function Bookshelf:_wrapFileBrowserItem(menu_ref, item)
     local plugin = self
-    local prev_callback = items.filemanager.callback
-    items.filemanager.callback = function()
+    local prev_callback = item.callback
+    item.callback = function()
         if menu_ref.onTapCloseMenu then menu_ref:onTapCloseMenu() end
         -- Decoupled from "Start with" (issue #98): route back to Bookshelf
         -- whenever it is the live home — i.e. its widget is on the stack,
@@ -1838,7 +2009,6 @@ function Bookshelf:_wireFastFileBrowserTab(force)
             end)
         end
     end
-    menu_ref._bookshelf_fm_tab_wrapped = true
 end
 
 -- Close the live widget if showing, otherwise safe-show. Mirrors the
@@ -1862,8 +2032,14 @@ function Bookshelf:onToggleBookshelf()
         self:_safeShow()
         return true
     end
-    if self:_isShowing() then
+    if self:_isShowing() and Bookshelf._shelfIsFront(self.ui, _live_widget, true) then
         UIManager:close(_live_widget)
+    elseif self:_isShowing() then
+        -- On the stack but out of sight (under the file browser a book's close
+        -- left over it): what the reader sees is "closed", so the toggle opens
+        -- it. Closing it there changed nothing on screen and took the home
+        -- overlay with it (Simple UI, Reddit 2026-11-30).
+        self:show()
     else
         self:_safeShow()
     end
@@ -1938,7 +2114,12 @@ function Bookshelf:onSetBookshelf(visible)
         return true
     end
     if visible then
-        if not self:_isShowing() then self:_safeShow() end
+        if not self:_isShowing() then
+            self:_safeShow()
+        elseif not Bookshelf._shelfIsFront(self.ui, _live_widget) then
+            -- On the stack but out of sight: show() raises it (see the toggle).
+            self:show()
+        end
     else
         if self:_isShowing() then UIManager:close(_live_widget) end
     end
@@ -2173,6 +2354,20 @@ function Bookshelf:onCloseDocument()
         -- Same reasoning for the progress cache: percent_finished /
         -- summary.status are now stale for this file specifically.
         if Repo.invalidateProgressCache then Repo.invalidateProgressCache(fp) end
+        -- A MangaDex chapter read to the end is marked read there, for a
+        -- signed-in reader (lib/bookshelf_mangadex_source). A CBZ only, and
+        -- only with MangaDex switched on, so no other close pays for it.
+        if fp:lower():match("%.cbz$") then
+            pcall(function()
+                if require("lib/bookshelf_settings_store").read("mangadex_enabled") ~= true then return end
+                local ds = self.ui.doc_settings
+                local summary = ds and ds:readSetting("summary")
+                local pct = ds and ds:readSetting("percent_finished")
+                local finished = (type(summary) == "table" and summary.status == "complete")
+                    or (type(pct) == "number" and pct >= 0.99)
+                require("lib/bookshelf_mangadex_source").bookClosed(fp, finished)
+            end)
+        end
     end
     -- The just-closed book jumped to the top of ReadHistory and its progress
     -- moved, so any chip whose SORT depends on read state has a stale cached
@@ -2348,8 +2543,38 @@ function Bookshelf:onExit()
     require("lib/bookshelf_reader_park").noteExit()
     -- A scan stopped by a clean exit did not crash on its book (issue 518).
     pcall(function() require("lib/bookshelf_render_guard").clear() end)
+    -- Nor did a start that ends in a clean exit (lib/bookshelf_start_guard).
+    pcall(function() require("lib/bookshelf_start_guard").settle() end)
+    -- MangaDex downloads run in children of their own: stop them with us.
+    local jobs = package.loaded["lib/bookshelf_mangadex_jobs"]
+    if jobs then pcall(jobs.shutdown) end
+    -- And its databases written, checkpointed and closed.
+    local mdx_store = package.loaded["lib/bookshelf_mangadex_store"]
+    if mdx_store then pcall(mdx_store.close) end
+    -- The book facts and OPDS cache too: close() flushes the facts' pending
+    -- writes (flushSoon waits 3 s, and an exit inside that lost them) and
+    -- cuts each -wal to nothing, so the next start does not read it back.
+    for _i, m in ipairs({ "lib/bookshelf_book_facts_db", "lib/bookshelf_opds_db" }) do
+        local db = package.loaded[m]
+        if db then pcall(db.close) end
+    end
 end
 Bookshelf.onRestart = Bookshelf.onExit
+
+-- Going to sleep, or powering off: every database is checkpointed and
+-- closed, as on exit (a battery that dies asleep loses nothing committed).
+-- Each opens again on its next use. Must NOT return true: other handlers
+-- still have to see the event.
+function Bookshelf:onSuspend()
+    local mdx_store = package.loaded["lib/bookshelf_mangadex_store"]
+    if mdx_store then pcall(mdx_store.close) end
+    for _i, m in ipairs({ "lib/bookshelf_book_facts_db", "lib/bookshelf_opds_db" }) do
+        local db = package.loaded[m]
+        if db then pcall(db.close) end
+    end
+end
+Bookshelf.onPowerOff = Bookshelf.onSuspend
+Bookshelf.onReboot = Bookshelf.onSuspend
 
 -- KOReader broadcasts ShowingReader just before ANY reader spins up (from
 -- the shelf, History, Collections, another plugin). If the shelf is on the
@@ -2373,6 +2598,11 @@ function Bookshelf:onShowingReader()
     if _live_widget then
         _live_widget._tree_fresh = nil
         _live_widget.dithered = nil
+        -- Leaving the shelf for a book: its place is written now, a natural
+        -- boundary, not by the nav timer, which would fire in the book.
+        if _live_widget._flushNavStateNow then
+            pcall(_live_widget._flushNavStateNow, _live_widget)
+        end
     end
     if _live_widget and UIManager:isWidgetShown(_live_widget) then
         _live_widget._suppress_transition_paint = true
@@ -2396,6 +2626,17 @@ end
 -- widget is the shared singleton, so clearing it here unblocks the eventual
 -- return-to-shelf paint when this book is closed.
 function Bookshelf:onReaderReady()
+    -- A MangaDex download opened, by any route: download ahead (the setting).
+    -- After the first page is up, and only for a CBZ with MangaDex on.
+    local fp = self.ui and self.ui.document and self.ui.document.file
+    if type(fp) == "string" and fp:lower():match("%.cbz$") then
+        UIManager:scheduleIn(5, function()
+            pcall(function()
+                if require("lib/bookshelf_settings_store").read("mangadex_enabled") ~= true then return end
+                require("lib/bookshelf_mangadex_source").bookOpened(fp)
+            end)
+        end)
+    end
     local MF = package.loaded["lib/bookshelf_micro_fullscreen"]
     if type(MF) == "table" then MF.hold_paint = nil end
     -- The page-count scan lays books out as the reader does; the status bar's
@@ -2666,6 +2907,7 @@ function Bookshelf:scanPageCounts(opts)
         calibre   = {},
         publisher = {},
         hardcover = {},
+        stable    = {},
         rendered  = {},
         failed    = {},
     }
@@ -2729,13 +2971,20 @@ function Bookshelf:scanPageCounts(opts)
     local function fastFraction(f) return FAST_SHARE * f end
     local function renderFraction(f) return FAST_SHARE + (1 - FAST_SHARE) * f end
     local function lookupTitle() return _("Looking up page numbers\xe2\x80\xa6") end
-    -- Before it, a book whose pages turn: book-open-page-variant,
-    -- book-open-variant and book-open-o, one per update. Private Use Area
-    -- code points, which is what the status line's icon path renders safely.
-    local SCAN_ICONS = { "\xee\xb3\x99", "\xee\x9e\xbd", "\xee\x8a\x8b" }
+    -- Before it, a book whose pages turn (Progress.BOOK_ICONS).
 
     local function classify()
-        for _i, fp in ipairs(fps) do
+        -- Each book's facts read in blocks rather than one cold lookup a book
+        -- (a quarter of the database time; audit 2026-12-20), a block at a
+        -- time so a slice between breaths stays short on a large library.
+        local okF, Facts = pcall(require, "lib/bookshelf_book_facts_db")
+        local BLOCK = 500
+        for i, fp in ipairs(fps) do
+            if okF and Facts.prefetch and i % BLOCK == 1 then
+                local block = {}
+                for k = i, math.min(i + BLOCK - 1, #fps) do block[#block + 1] = fps[k] end
+                pcall(Facts.prefetch, block)
+            end
             maybeBreathe()
             local fn = Repo.pageCountFromFilename
                        and Repo.pageCountFromFilename(fp)
@@ -2793,7 +3042,7 @@ function Bookshelf:scanPageCounts(opts)
     local ok_run, err_run = xpcall(function()
         local job = Progress.begin{
             title  = lookupTitle(),
-            icons  = SCAN_ICONS,
+            icons  = Progress.BOOK_ICONS,
             shelf = function() return _live_widget end,
         }
         classify()
@@ -2810,7 +3059,13 @@ function Bookshelf:scanPageCounts(opts)
         -- (bookshelf_pagemap_probe) -- the truest count there is, and
         -- milliseconds per book. Stop in the status line cancels.
         report.cancelled = false
-        if opts.publisher ~= false then
+        -- With KOReader's Characters per page default set to override
+        -- publisher page numbers, a book's own list is not the count it will
+        -- show: the render pass counts it the way KOReader will instead.
+        local ok_lay, Lay = pcall(require, "lib/bookshelf_reader_layout")
+        local cpp_overrides = ok_lay and Lay.charsPerPage and Lay.charsPerPage()
+                              and Lay.overridesPublisher() and opts.render ~= false
+        if opts.publisher ~= false and not cpp_overrides then
             -- In forked batches, like the render pass: the zip reads leave
             -- the main process, so the shelf keeps answering taps (device
             -- report: swipes queued until this pass finished), and the
@@ -3012,9 +3267,15 @@ function Bookshelf:scanPageCounts(opts)
                         local G = require("lib/bookshelf_render_guard")
                         local ok_g, headroom, avail = pcall(G.childLimits)
                         if not ok_g then headroom, avail = nil, nil end
+                        -- And a book that never finishes ends with its child.
+                        G.childDeadline()
                         local ok_pc, pc = pcall(function()
                             local DocumentRegistry = require("document/documentregistry")
-                            local doc = DocumentRegistry:openDocument(fp)
+                            -- Without the two full collections openDocument
+                            -- forces: ~1.2 s a book here for nothing.
+                            local doc = G.withoutForcedCollect(function()
+                                return DocumentRegistry:openDocument(fp)
+                            end)
                             if not doc then return nil end
                             -- The reader's own layout, not crengine's defaults:
                             -- the count is shown as the book's page count. Its
@@ -3025,10 +3286,20 @@ function Bookshelf:scanPageCounts(opts)
                             if ok_l then pcall(Layout.afterLoad, doc) end
                             if doc.render then doc:render() end
                             local n = doc:getPageCount()
+                            -- KOReader's Characters per page default, when it
+                            -- applies to this book: the count it will show on
+                            -- the first open.
+                            local sp
+                            if ok_l and Layout.stablePages then
+                                local ok_s, v = pcall(Layout.stablePages, doc)
+                                if ok_s then sp = v end
+                            end
                             pcall(function() doc:close() end)
-                            return n
+                            return ok_l and Layout.countLine(n, sp) or n
                         end)
-                        if ok_pc and tonumber(pc) and tonumber(pc) > 0 then return tostring(pc) end
+                        if ok_pc and pc ~= nil and require("lib/bookshelf_reader_layout").readCountLine(tostring(pc)) then
+                            return tostring(pc)
+                        end
                         -- No count: why, for the log (not a number, so the
                         -- parent takes it as a failure).
                         return "!" .. G.failureNote(ok_pc and "no count" or pc, headroom, avail)
@@ -3047,14 +3318,27 @@ function Bookshelf:scanPageCounts(opts)
                 end
                 processed = i
                 logger.info(string.format("bookshelf: page count render %d/%d took %.1fs", i, #todo, elapsed))
-                local pages = tonumber(pages_s)
-                if pages and pages > 0 then
+                local pages, stable = require("lib/bookshelf_reader_layout").readCountLine(pages_s)
+                if pages and stable then
+                    -- Characters per page: layout-free like a publisher
+                    -- count, and the number the book will show once opened.
+                    persist(fp, pages, "print")
+                    report.stable[#report.stable + 1] =
+                        { name = nameFor(fp), pages = pages }
+                elseif pages and pages > 0 then
                     -- A render count is layout-derived, not publisher truth:
                     -- it stays out of sidecars (persist() only writes those
                     -- for publisher counts).
                     persist(fp, pages, "user")
                     report.rendered[#report.rendered + 1] =
                         { name = nameFor(fp), pages = pages }
+                elseif Guard.timedOut(elapsed) then
+                    -- The deadline ended it. The same file would hold the
+                    -- next scan just as long, so it is not tried again.
+                    failed[#failed + 1] = fp
+                    Guard.skip(BookshelfSettings, fp)
+                    logger.warn(string.format(
+                        "bookshelf: page count render gave up after %.0fs, skipped from now on: %s", elapsed, fp))
                 else
                     failed[#failed + 1] = fp
                     logger.warn("bookshelf: page count render failed:", fp,
@@ -3062,7 +3346,7 @@ function Bookshelf:scanPageCounts(opts)
                 end
                 -- Flush every few books: a mid-scan crash or battery death
                 -- should not cost the finished work.
-                if #report.rendered % 10 == 0 then SpineShelf.flushPersist() end
+                if (#report.rendered + #report.stable) % 10 == 0 then SpineShelf.flushPersist() end
             end
         end
         Guard.clear()
@@ -3091,14 +3375,22 @@ end
 -- role filter only applies to fresh fetches). Cancellable via the progress
 -- message; same armed-dismiss guard as the settings module's paced scans
 -- (the launching tap can bleed onto the fresh message).
-function Bookshelf:refreshHardcoverDetails()
+function Bookshelf:refreshHardcoverDetails(online)
+    -- Connected first: offers Wi-Fi when off, and comes back here once it
+    -- is up; declined, nothing runs.
+    if not online then
+        local ok_hc0, HC = pcall(require, "lib/bookshelf_hardcover")
+        if ok_hc0 and HC and HC.whenOnline then
+            return HC.whenOnline(function() self:refreshHardcoverDetails(true) end)
+        end
+    end
     local InfoMessage = require("ui/widget/infomessage")
     local T = require("ffi/util").template
     local ok_hc, Hardcover = pcall(require, "lib/bookshelf_hardcover")
     if not ok_hc or not Hardcover
             or not (Hardcover.isAvailable and Hardcover.isAvailable()) then
         UIManager:show(InfoMessage:new{
-            text = _("Hardcover plugin is not available"), timeout = 3 })
+            text = _("Not connected to Hardcover"), timeout = 3 })
         return
     end
     local files = Hardcover.linkedFiles and Hardcover.linkedFiles() or {}
@@ -3507,6 +3799,12 @@ function Bookshelf:onBookMetadataChanged(prop_updated)
         UIManager:nextTick(function()
             self._metadata_rebuild_pending = false
             if _live_widget and self:_isShowing() and _live_widget._rebuild then
+                -- Shown but under another window (a book, a browser): no
+                -- refresh through it (BookshelfWidget:_holdBackgroundUpdate).
+                if _live_widget._holdBackgroundUpdate
+                        and _live_widget:_holdBackgroundUpdate() then
+                    return
+                end
                 _live_widget:_rebuild()
                 UIManager:setDirty(_live_widget, "ui")
             end
@@ -3563,12 +3861,27 @@ function Bookshelf:deletePluginSettings()
     -- left, as before; so are other plugins' files (the Hardcover sync
     -- plugin's settings, which bookshelf only reads and adds to).
     local sdir = Paths.settingsDir()
+    -- MangaDex's databases may be open in this session: closed first, and
+    -- the store told to write nothing more (a job finishing later would
+    -- otherwise make them again).
+    pcall(function() require("lib/bookshelf_mangadex_db").closeAll() end)
+    local mdx_store = package.loaded["lib/bookshelf_mangadex_store"]
+    if mdx_store and mdx_store.detachStorage then pcall(mdx_store.detachStorage) end
     for _i, f in ipairs({ "settings.lua", "micromodule_data.lua", "hardcover_links.lua",
-                          "book_facts.sqlite3", "hardcover.sqlite3" }) do
-        for _j, c in ipairs({ "", ".old", "-wal", "-shm", "-journal" }) do
+                          "book_facts.sqlite3", "hardcover.sqlite3",
+                          -- MangaDex: the download index and sync queue, the
+                          -- sign-in, and files test builds left. Its cache
+                          -- database goes with the cache folder below.
+                          -- mangadex.txt is the reader's own and stays.
+                          "mangadex.sqlite3", "mangadex_downloads.lua", "mangadex_downloads.lua.migrated",
+                          "mangadex_pending.lua", "mangadex_account.lua" }) do
+        for _j, c in ipairs({ "", ".old", ".tmp", "-wal", "-shm", "-journal" }) do
             os.remove(sdir .. "/" .. f .. c)
         end
     end
+    -- And the cache database by name, for where the folder cannot be purged.
+    local mdx_cache = Paths.cacheDir() .. "/mangadex/mangadex_cache.sqlite3"
+    for _j, c in ipairs({ "", "-wal", "-shm", "-journal" }) do os.remove(mdx_cache .. c) end
     local ok_ffi, ffiutil = pcall(require, "ffi/util")
     if ok_ffi and ffiutil and type(ffiutil.purgeDir) == "function" then
         pcall(ffiutil.purgeDir, Paths.cacheDir())

@@ -135,6 +135,7 @@ package.loaded["datastorage"] = {
 
 local helpers = dofile("tests/_helpers.lua")
 local t = helpers.runner()
+local eq = helpers.eq
 
 -- One tree, one mtime table, and a counter for how many directories the walk
 -- actually reads. That counter is the whole point: a snapshot that is accepted
@@ -213,6 +214,22 @@ t.test("a changed directory makes the restart walk again", function()
     assert(#out == 3, "the new book never appeared: got " .. #out)
 end)
 
+t.test("cache listeners hear a changed book set, not just a changed directory mtime", function()
+    setup()
+    local Repo = freshRepo()
+    local owner, heard = {}, {}
+    Repo.onCacheInvalidation(owner, function(_, event) heard[#heard + 1] = event end)
+    Repo.getLatest(10)
+    mtimes["/home"] = 11
+    Repo.getLatest(10)
+    assert(#heard == 0)
+    tree["/home"] = { ".", "..", "sub" }
+    mtimes["/home"] = 12
+    assert(#Repo.getLatest(10) == 1)
+    assert(#heard == 1 and heard[1].kind == "walkChanged")
+    assert(heard[1].epoch == Repo.cacheEpoch())
+end)
+
 t.test("a deleted book is noticed too", function()
     setup()
     freshRepo().getLatest(10)
@@ -233,6 +250,24 @@ t.test("a snapshot from a different library is not used", function()
     dir_reads = 0
     freshRepo().getLatest(10)
     assert(dir_reads > 0, "a snapshot for another home_dir was accepted")
+end)
+
+t.test("a folder shelf's walk does not replace the library's saved walk", function()
+    setup()
+    freshRepo().getLatest(10)
+    -- A shelf on a folder outside the library (or a folder_flat shelf) walks
+    -- that folder. There is one snapshot file: the PW5's held a deleted
+    -- folder's empty walk, so every launch walked the whole library again.
+    tree["/other"] = { ".", "..", "x.epub" }
+    mtimes["/other"], mtimes["/other/x.epub"] = 5, 50
+    local Repo = freshRepo()
+    Repo.getLatest(10)
+    Repo.getFolderSections(10, 0, nil, nil, { root = "/other" })
+    eq(disk.data and disk.data.key, "/home:3", "the folder's walk replaced the library's")
+    dir_reads = 0
+    local out = freshRepo().getLatest(10)
+    eq(#out, 2)
+    eq(dir_reads, 0, "the restart walked the library again")
 end)
 
 t.test("a snapshot from an older format is not used", function()
@@ -263,6 +298,65 @@ t.test("invalidateWalkCache drops the snapshot as well as the memory", function(
     -- survives a restart, or the next launch resurrects what was invalidated.
     assert(disk.deletes > 0, "the persisted walk survived an invalidation")
     assert(disk.data == nil, "the snapshot is still on disk")
+end)
+
+-- ── a copy that left the folders' mtimes alone (Reddit: calibre over USB) ───
+-- calibre writing to a FAT reader from Windows can add a book without moving
+-- its folder's modified time. The mtime check then accepts the old walk, so
+-- the shelf checks the folders' contents in the background (Repo.verifyWalk).
+
+t.test("verifyWalk finds a book added without an mtime change, after a restart", function()
+    setup()
+    freshRepo().getLatest(10)
+    local Repo = freshRepo()
+    local eq_n = #Repo.getLatest(10)
+    assert(eq_n == 2)
+    -- Copied in over USB: a new name, every mtime as it was.
+    tree["/home/sub"] = { ".", "..", "b.epub", "new.epub" }
+    _G._test_bim_data["/home/sub/new.epub"] = { title = "New" }
+    assert(#Repo.getLatest(10) == 2, "fixture: the mtime check should still accept the old walk")
+    assert(Repo.verifyWalk() == true, "the new book was not noticed")
+    local out = Repo.getLatest(10)
+    assert(#out == 3, "the new book never appeared: got " .. #out)
+    assert(Repo.verifyWalk() == false, "a fresh walk should match its folders")
+end)
+
+t.test("verifyWalk finds a removed book too", function()
+    setup()
+    local Repo = freshRepo()
+    Repo.getLatest(10)
+    tree["/home"] = { ".", "..", "sub" }
+    assert(Repo.verifyWalk() == true)
+    assert(#Repo.getLatest(10) == 1)
+end)
+
+t.test("verifyWalk ignores sidecars and hidden files, and does nothing before a walk", function()
+    setup()
+    local Repo = freshRepo()
+    assert(Repo.verifyWalk() == false, "no walk yet: nothing to check")
+    Repo.getLatest(10)
+    -- Opening a book makes its .sdr; macOS leaves ._ files and .DS_Store.
+    tree["/home"] = { ".", "..", "a.epub", "sub", "a.sdr", ".DS_Store", "._a.epub" }
+    local saves = disk.saves
+    assert(Repo.verifyWalk() == false, "a sidecar or a hidden file is not a new book")
+    assert(disk.saves == saves, "nothing walked or saved")
+end)
+
+t.test("the saved walk still starts with no directories read", function()
+    setup()
+    freshRepo().getLatest(10)
+    dir_reads = 0
+    freshRepo().getLatest(10)
+    assert(dir_reads == 0, "the contents check crept into the start-up path")
+end)
+
+t.test("wiring: the shelf checks after a USB unplug and once after it opens", function()
+    local w = io.open("lib/bookshelf_widget.lua"):read("*a")
+    assert(w:find("function BookshelfWidget:onNotCharging()", 1, true))
+    local unplug = w:match("function BookshelfWidget:onNotCharging%(%)(.-)\nend\n")
+    assert(unplug and unplug:find("self:_verifyWalkSoon(3)", 1, true), "USB unplug")
+    assert(w:find("self:_verifyWalkSoon(8)", 1, true), "after the shelf opens")
+    assert(w:find("local ok, changed = pcall(Repo.verifyWalk)", 1, true))
 end)
 
 -- ── plugin formats: the walk is only valid for the format set it saw ─────────

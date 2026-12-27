@@ -14,6 +14,25 @@ the trailing `.N` is the fork revision, reset whenever the upstream base changes
 
 _Nothing yet._
 
+## [7.0.2.1] - 2026-12-27
+
+Synced 16 upstream releases from v6.4.0 through v7.0.2, plus one later
+commit (37a57d36) that tells other plugins when to refresh their book lists.
+
+### What's changed
+
+- **Long-press a book in Spines to open Arrange.** Pick Book details there, turn individual covers out, stack books flat, vary heights and colours, or give the shelf a slight lean. You can reorder collections and favourites by hand.
+- **Browse series inside series.** Group names like `Discworld: Witches` under Discworld in Settings > Library & search. Series boxes also work in Covers and List. You can group books by decade and sort by reading time left.
+- **Read manga offline.** Optional MangaDex shelves support search, CBZ downloads and downloading ahead. Bookshelf reads ComicInfo.xml metadata and recognises right-to-left manga.
+- **Use Online tools** to send themes and sleep screens from a phone on the same Wi-Fi, find book descriptions and download the offline guide. Hardcover can work independently of a sync plugin. The new Vocab Word module revisits words from KOReader's vocabulary builder.
+- **On colour Kobos**, shelf turns are smoother and background downloads cause fewer flashes. Ghostbusters adds extra refreshes for ghosting. Page buttons now turn the visible window, and books copied over USB appear automatically.
+- Faster startup and shelf switching, lower memory use on large shelves, and fixes for OPDS search, cover refreshes, lock screens and returning to the right page.
+
+### Fork changes
+
+- Kept the sleep screen fallback, direct suspend requests and reader-configured multiswipe sleep, including when a book stays open behind the shelf.
+- Background checks now use upstream's new worker to check this fork. Manual updates, branch installs, release links and the changelog also stay on this fork.
+
 ## [6.3.3.1] - 2026-11-08
 
 Synced with upstream **v6.3.3** (1,222 commits since the previous fork build).

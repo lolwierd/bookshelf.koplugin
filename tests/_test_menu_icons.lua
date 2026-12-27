@@ -30,7 +30,7 @@ local function codepoint(g)
 end
 
 local NAMES = { "RESET", "SHELF_SIZE", "SHELVES", "THEME",
-                "HARDCOVER", "SETTINGS", "UPDATES",
+                "HARDCOVER", "HARDCOVER_OFF", "ONLINE", "SETTINGS", "UPDATES",
                 -- A theme's parts: the Theme menu's rows and the Theme
                 -- library's cards (ornaments: bookshelf_ornaments' cup).
                 "WALLPAPER", "PLANK", "COLORS", "LIGHT", "DARK", "LIGHT_DARK" }
@@ -45,11 +45,18 @@ local WANTS_ICON = {
     bookshelf_shelf_size = true,
     bookshelf_shelf_tabs = true,
     bookshelf_theme      = true,
-    bookshelf_hardcover  = true,
+    bookshelf_online     = true,
     bookshelf_settings   = true,
     bookshelf_updates    = true,
     bookshelf_about      = false,
 }
+
+-- Maintainer: "I don't think the hardcover icon is right - we should change
+-- that I think to a chain link icon". Linking is what it does.
+t.test("Hardcover is a chain link, and its crossed-out one clears a link", function()
+    eq(codepoint(Icons.HARDCOVER), 0xEA38)       -- link-variant
+    eq(codepoint(Icons.HARDCOVER_OFF), 0xEA39)   -- link-variant-off
+end)
 
 t.test("every glyph sits inside the Private Use Area", function()
     for _i, name in ipairs(NAMES) do
@@ -171,7 +178,7 @@ t.test("the bundled font actually has them", function()
     eq(out, "ok", "codepoints missing from the bundled symbols face: " .. out)
 end)
 
-t.test("the theme is a top-level row, after Edit shelves, with the image glyph", function()
+t.test("the theme is a top-level row, after Edit shelf menu, with the image glyph", function()
     -- Maintainer, 2026-10-02: the theme got a row of its own; 2026-10-09: it
     -- is the ONE theme menu, its editing rows included, so the palette
     -- glyph of the old editing menu went with it.
@@ -183,7 +190,7 @@ t.test("the theme is a top-level row, after Edit shelves, with the image glyph",
     local at
     for i, k in ipairs(keys) do if k == "bookshelf_theme" then at = i end end
     assert(at, "no bookshelf_theme in MENU_ORDER")
-    eq(keys[at - 1], "bookshelf_shelf_tabs", "the theme row is not just after Edit shelves")
+    eq(keys[at - 1], "bookshelf_shelf_tabs", "the theme row is not just after Edit shelf menu")
     local row = main:match("(menu_items%.bookshelf_theme = {.-\n    }\n)")
     assert(row and row:find("ThemeMenu.items(S)", 1, true), "the row does not open the Theme menu")
     assert(row:find("MenuIcons.THEME", 1, true), "the row's glyph is not THEME")

@@ -32,6 +32,39 @@ fn()
 
 -- ── the old values still mean what they meant ──────────────────────────────
 
+-- ── looks set by hand from Arrange, over the reasons ───────────────────────
+
+t.test("a hand-set look beats every reason, All included", function()
+    local spec = SpineShelf.faceOutSpec({ _base = "favorites",
+        poses = { ["/out"] = "out", ["/sp"] = "spine", ["/fl"] = "flat" } })
+    eq(spec.favorites, true, "the reasons are kept")
+    eq(SpineShelf.facesOut(spec, {}, { filepath = "/out" }, false), true)
+    eq(SpineShelf.facesOut(spec, {}, { filepath = "/sp" }, true), false, "a favourite turned spine out")
+    eq(SpineShelf.facesOut(spec, {}, { filepath = "/fl" }, true), false)
+    eq(SpineShelf.liesFlat(spec, { filepath = "/fl" }), true)
+    eq(SpineShelf.facesOut(spec, {}, { filepath = "/x" }, true), true, "the others by their reasons")
+    local all = SpineShelf.faceOutSpec({ _base = "all", poses = { ["/sp"] = "spine" } })
+    eq(SpineShelf.facesOut(all, {}, { filepath = "/sp" }), false)
+    eq(SpineShelf.facesOut(all, {}, { filepath = "/x" }), true)
+end)
+
+t.test("a table choice carries its looks too, and its own stays unchanged", function()
+    local stored = { favorites = true, reading = true }
+    local spec = SpineShelf.faceOutSpec({ favorites = true, reading = true, poses = { ["/a"] = "flat" } })
+    eq(spec.reading, true)
+    eq(spec.flat["/a"], true)
+    eq(stored.flat, nil)
+    local chosen_flat = { ["/c"] = true }
+    local c = SpineShelf.faceOutSpec({ chosen = true, flat = chosen_flat, poses = { ["/d"] = "flat", ["/e"] = "spine" } })
+    eq(c.flat["/c"], true); eq(c.flat["/d"], true); eq(c.spine["/e"], true)
+    eq(chosen_flat["/d"], nil, "the stored set is not written to")
+end)
+
+t.test("books faced out by hand are something facing out", function()
+    eq(SpineShelf.faceOutEmpty(SpineShelf.faceOutSpec({ _base = false, poses = { ["/a"] = "out" } })), false)
+    eq(SpineShelf.faceOutEmpty(SpineShelf.faceOutSpec({ _base = false, poses = { ["/a"] = "flat" } })), true)
+end)
+
 t.test("nil and true are favourites, as they always were", function()
     -- The long-standing default. A config that has never touched this setting
     -- stores nothing at all, so nil is the case that covers most shelves.
@@ -235,6 +268,63 @@ t.test("a collection that has gone says so in the picker", function()
     local fn = ed:match("\nfunction Editor:_openFaceOut%b()(.-)\nend\n")
     assert(fn and fn:find("not found", 1, true),
         "a deleted or renamed collection still reads as chosen, and the shelf silently faces nothing out")
+end)
+
+-- ── Choose for each book (hand-ordered shelves) ───────────────────────────
+
+t.test("chosen: every book faces out but the ones turned spine out", function()
+    local spec = SpineShelf.faceOutSpec({ chosen = true, spine = { ["/b/spine"] = true } })
+    eq(spec.chosen, true)
+    eq(SpineShelf.facesOut(spec, {}, { filepath = "/b/cover" }, false, nil), true)
+    eq(SpineShelf.facesOut(spec, {}, { filepath = "/b/spine" }, false, nil), false)
+end)
+
+t.test("chosen: the reader's choice stands alone, no other reason overrides it", function()
+    -- A favourite turned spine out stays spine out: a toggle that a reason
+    -- quietly overrules reads as broken.
+    local spec = SpineShelf.faceOutSpec({ chosen = true, favorites = true, reading = true, recent = 5,
+        spine = { ["/b/fav"] = true } })
+    eq(spec.favorites, nil); eq(spec.reading, nil); eq(spec.recent, nil)
+    eq(SpineShelf.facesOut(spec, {}, { filepath = "/b/fav", status = "reading" }, true,
+        { ["/b/fav"] = true }), false)
+end)
+
+t.test("chosen: with nothing turned yet, and it is not 'nothing faces out'", function()
+    local spec = SpineShelf.faceOutSpec({ chosen = true })
+    eq(type(spec.spine), "table")
+    eq(SpineShelf.faceOutEmpty(spec), false)
+    eq(SpineShelf.facesOut(spec, {}, { filepath = "/b/any" }, false, nil), true)
+    -- A thing with no file (a folder, a group) never faces out, as before.
+    eq(SpineShelf.facesOut(spec, {}, {}, false, nil), false)
+end)
+
+t.test("chosen: all books still wins when both are somehow stored", function()
+    eq(SpineShelf.faceOutSpec({ all = true, chosen = true }).all, true)
+end)
+
+t.test("the kept plan is dropped when a book is turned, though the choice is the same table", function()
+    -- Maintainer, on the PW5: Face out turned a book once, then seemed dead.
+    -- The plan cache's key wrote the turned books as the table's address,
+    -- which a turn made in place does not change: the first turn created the
+    -- table (a new address, a new plan), every later one reused the old plan.
+    local body = src:match("\nlocal function _optsKey%(opts%)\n(.-)\nend\n")
+    assert(body, "_optsKey moved")
+    local key = load("local opts = ...\n" .. body, "optskey", "t", setmetatable({
+        SpineShelf = { has_wallpaper = false }, _nightMode = function() return false end,
+    }, { __index = _G }))
+    local choice = { chosen = true, spine = {} }
+    local opts = { face_out = choice, content_w = 1000 }
+    local k0 = key(opts)
+    choice.spine["/b/one"] = true
+    local k1 = key(opts)
+    assert(k0 ~= k1, "a book turned spine out is drawn from the plan before it")
+    choice.spine["/b/one"] = nil
+    eq(key(opts), k0, "turned back: the same shelf, the same key")
+    choice.spine["/b/one"], choice.spine["/b/two"] = true, true
+    local k2 = key(opts)
+    assert(k2 ~= k1)
+    -- Stable whatever order pairs() walks them in.
+    eq(key({ face_out = { chosen = true, spine = { ["/b/two"] = true, ["/b/one"] = true } }, content_w = 1000 }), k2)
 end)
 
 t.done()

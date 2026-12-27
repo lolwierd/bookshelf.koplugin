@@ -117,8 +117,11 @@ function FolderStack:init()
     -- Custom folder image (#70), resolved here rather than where it is drawn
     -- (below) because it decides the card's shape as well as its picture.
     local custom_image_path
-    if want_art and self.folder and self.folder.path then
-        custom_image_path = ImageSource.resolveFolderImage(self.folder.path)
+    if want_art and self.folder then
+        -- A shelf of shelves' tile has no path; its picture comes on the
+        -- record (issue 564).
+        custom_image_path = self.folder.custom_image
+            or (self.folder.path and ImageSource.resolveFolderImage(self.folder.path))
     end
     if BookshelfSettings.isTrue("true_cover_aspect") and not show_cardboard then
         -- A folder with its own image takes that image's shape, not its first
@@ -269,6 +272,8 @@ function FolderStack:init()
                 book             = self.folder.first_book,
                 width            = art_w,
                 height           = art_h,
+                -- A source's title with something of it downloaded.
+                mark_downloaded  = SpineWidget.wantsDownloadedMark(self.folder) or nil,
                 -- ONLY under the cardboard. cover_align_top top-anchors a
                 -- shorter-than-box cover and background-fills the remainder,
                 -- and that remainder is invisible only because the cardboard

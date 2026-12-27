@@ -113,7 +113,17 @@ local ScaledCoverCache = {
     _disk_miss  = {},  -- filepath → true, books known not to be on disk
     _disk_hits  = 0,   -- perf: covers served from disk this session
     _disk_writes= 0,   -- perf: covers written to disk this session
+    -- Disk copies waiting to be written (_queueWrite): the order, and each
+    -- book's copy; when the next may be written.
+    _write_q     = {},
+    _write_bb    = {},
+    _write_own   = {},  -- filepath → true: its waiting copy was made for the write
+    _write_after = 0,
 }
+
+ScaledCoverCache.DISK_WRITE_DELAY_S  = 2     -- quiet before writing (no new covers)
+ScaledCoverCache.DISK_WRITE_BUDGET_S = 0.03  -- per step, after the first write
+ScaledCoverCache.DISK_WRITE_TICK_S   = 0.2   -- between steps
 
 -- Default RAM budget, by device memory ----------------------------------
 --
@@ -182,6 +192,18 @@ local function _disk()
         DiskCache = (ok and mod) or false
     end
     return DiskCache or nil
+end
+
+local _gettime = require("lib/bookshelf_gettime")
+
+-- _eventLoop() -> KOReader's UIManager when there is one to write the disk
+-- copies later (_queueWrite), else nil: tests and standalone use write them
+-- at once. A table only: after a failed require LuaJIT leaves its loading
+-- sentinel in package.loaded.
+local function _eventLoop()
+    local ok, UM = pcall(require, "ui/uimanager")
+    if ok and type(UM) == "table" and type(UM.scheduleIn) == "function" then return UM end
+    return nil
 end
 
 -- setByteBudget(bytes) — hard cap on total resident cover bytes. Optional
@@ -371,17 +393,24 @@ function ScaledCoverCache:put(filepath, bb, from_disk)
     -- stays what it was rather than taking boosted pixels.
     local ok_ic0, IC0 = pcall(require, "lib/bookshelf_image_contrast")
     local arrived_boosted = ok_ic0 and IC0 and IC0.isBoosted(bb)
-    if not from_disk and not arrived_boosted then
-        local D = _disk()
-        if D then
-            -- store() reports failure by RETURNING false, so the pcall
-            -- result alone would count a full disk as a successful write.
-            local ok, wrote = pcall(D.store, filepath, bb)
-            if ok and wrote then
-                self._disk_writes = self._disk_writes + 1
-                -- It is on disk now, so a later probe should find it.
-                self._disk_miss[filepath] = nil
-            end
+    if not from_disk and not arrived_boosted and _disk() then
+        -- After the turn, not during it (_queueWrite): 20-26 ms a cover on a
+        -- PW5, ~180 ms of a page of nine new ones. The disk copy has to be
+        -- the raw one, and the boost below changes this buffer in place, so
+        -- with Image contrast on a raw copy is what waits (a memory copy,
+        -- well under a millisecond), freed once written. Immediate with no
+        -- event loop to write it later, or when no copy can be made.
+        local boosting = ok_ic0 and IC0 and IC0.boost and (tonumber(IC0.boost()) or 0) > 0
+        local UM = _eventLoop()
+        local wbb = bb
+        if UM and boosting then
+            local ok_c, raw = pcall(function() return bb:copy() end)
+            wbb = ok_c and raw or nil
+        end
+        if UM and wbb then
+            self:_queueWrite(filepath, wbb, UM, wbb ~= bb)
+        else
+            self:_writeNow(filepath, bb)
         end
     end
     -- Image contrast's boost, on the copy in memory only: the disk copy
@@ -394,11 +423,195 @@ function ScaledCoverCache:put(filepath, bb, from_disk)
     return bb
 end
 
+-- _writeNow(filepath, bb): the disk copy, now. Failures cost nothing but the
+-- disk cache.
+function ScaledCoverCache:_writeNow(filepath, bb)
+    local D = _disk()
+    if not D then return end
+    -- store() reports failure by RETURNING false, so the pcall
+    -- result alone would count a full disk as a successful write.
+    local ok, wrote = pcall(D.store, filepath, bb)
+    if ok and wrote then
+        self._disk_writes = self._disk_writes + 1
+        -- It is on disk now, so a later probe should find it.
+        self._disk_miss[filepath] = nil
+    end
+end
+
+-- _queueWrite(filepath, bb, UIManager): the disk copy, once covers stop
+-- arriving for DISK_WRITE_DELAY_S (a reader paging on keeps making them),
+-- then a few at a time (_writeStep). A later put of the same book replaces
+-- the waiting copy; drop and clear cancel it; flushWrites writes them all.
+-- owned: bb is a raw copy made for the write, freed once written or cancelled.
+function ScaledCoverCache:_queueWrite(filepath, bb, UM, owned)
+    if not self._write_bb[filepath] then
+        self._write_q[#self._write_q + 1] = filepath
+    else
+        self:_cancelWrite(filepath)
+    end
+    self._write_bb[filepath] = bb
+    self._write_own[filepath] = owned or nil
+    self._write_after = _gettime() + ScaledCoverCache.DISK_WRITE_DELAY_S
+    if not self._write_fn then
+        self._write_fn = function() self:_writeStep(UM) end
+        UM:scheduleIn(ScaledCoverCache.DISK_WRITE_DELAY_S, self._write_fn)
+    end
+end
+
+-- _cancelWrite(filepath): the waiting copy is not written; a raw copy made
+-- for it is freed. Its place in the order stays (an empty slot is skipped).
+function ScaledCoverCache:_cancelWrite(filepath)
+    local bb = self._write_bb[filepath]
+    if bb and self._write_own[filepath] then pcall(function() bb:free() end) end
+    self._write_bb[filepath], self._write_own[filepath] = nil, nil
+end
+
+-- _writeQueued(filepath): the waiting copy, written now and let go.
+function ScaledCoverCache:_writeQueued(filepath)
+    local bb = self._write_bb[filepath]
+    if not bb then return end
+    self:_writeNow(filepath, bb)
+    self:_cancelWrite(filepath)
+end
+
+function ScaledCoverCache:_writeStep(UM)
+    self._write_fn = nil
+    if #self._write_q == 0 then return end
+    local wait = self._write_after - _gettime()
+    if wait > 0 then
+        self._write_fn = function() self:_writeStep(UM) end
+        UM:scheduleIn(wait, self._write_fn)
+        return
+    end
+    local deadline = _gettime() + ScaledCoverCache.DISK_WRITE_BUDGET_S
+    local first = true
+    while #self._write_q > 0 and (first or _gettime() < deadline) do
+        first = false
+        self:_writeQueued(table.remove(self._write_q, 1))
+    end
+    if #self._write_q > 0 then
+        self._write_fn = function() self:_writeStep(UM) end
+        UM:scheduleIn(ScaledCoverCache.DISK_WRITE_TICK_S, self._write_fn)
+    end
+end
+
+-- flushWrites(): every disk copy still waiting, now (suspend, exit): one not
+-- written is a cover decoded again next session.
+function ScaledCoverCache:flushWrites()
+    local q = self._write_q
+    self._write_q = {}
+    for _i, fp in ipairs(q) do self:_writeQueued(fp) end
+end
+
+-- getSized / putSized(fp, w, h[, bb][, tag]) -- a cover kept at one exact
+-- size: a series or folder stack's cover (drawn at the book's own shape, not
+-- the grid's 2:3 slot, so the book's own entry never served it and each
+-- paint decoded it from BIM: 60% of a Series page turn on a PW5), and a list
+-- thumbnail (made from the book's shelf-sized cover, ~100 KB for ~5 KB).
+-- In memory only (cheap to remake; the disk keeps one file per book), and
+-- in an LRU of their own with their own budget: sharing the shelf covers'
+-- one, a cycle through six shelves pushed ~8 MB of covers through it and
+-- flushed every thumbnail, so each visit made them again and pulled their
+-- source covers back in from disk. drop(), dropMemory() and clear() take
+-- them with the rest.
+local SIZED = "\1sized:"
+-- tag: what kind of copy, when two kinds can share a size (a stack's whole
+-- cover and a grid's cropped thumbnail of the same book).
+local function _sizedKey(fp, w, h, tag)
+    return SIZED .. fp .. "|" .. tostring(w) .. "x" .. tostring(h) .. (tag and (":" .. tag) or "")
+end
+
+-- sizedBudget() -> bytes for the sized copies: a quarter of the cover
+-- budget, at least 4 MB (24 MB > 6 MB: ~1,200 grey thumbnails or ~60 stack
+-- covers).
+function ScaledCoverCache:sizedBudget()
+    return math.max(4 * 1024 * 1024, math.floor((self._byte_budget or 0) / 4))
+end
+
+-- The store: key -> { bb, bytes, t }. Use order is a queue of {key, t}
+-- appended on every use; a popped item whose t is not the entry's own is a
+-- stale use and skipped (no O(n) removal per hit, ~100 hits a list page).
+function ScaledCoverCache:_szReset()
+    for _k, e in pairs(self._sz or {}) do
+        self._orphan_bytes = (self._orphan_bytes or 0) + e.bytes
+    end
+    self._sz, self._sz_q, self._sz_head, self._sz_tick = {}, {}, 1, 0
+    self._sz_n, self._sized_bytes = 0, 0
+end
+
+function ScaledCoverCache:_szTouch(key, e)
+    self._sz_tick = self._sz_tick + 1
+    e.t = self._sz_tick
+    local q = self._sz_q
+    q[#q + 1] = { key, e.t }
+    -- Compact a queue grown mostly stale.
+    if #q - self._sz_head > 4 * self._sz_n + 64 then
+        local live = {}
+        for i = self._sz_head, #q do
+            local it = q[i]
+            local x = self._sz[it[1]]
+            if x and x.t == it[2] then live[#live + 1] = it end
+        end
+        self._sz_q, self._sz_head = live, 1
+    end
+end
+
+function ScaledCoverCache:_szRemove(key)
+    local e = self._sz[key]
+    if not e then return end
+    self._sz[key] = nil
+    self._sz_n = self._sz_n - 1
+    self._sized_bytes = self._sized_bytes - e.bytes
+    self._orphan_bytes = (self._orphan_bytes or 0) + e.bytes
+end
+
+function ScaledCoverCache:getSized(fp, w, h, tag)
+    if not fp or fp == "" or not self._sz then return nil end
+    local key = _sizedKey(fp, w, h, tag)
+    local e = self._sz[key]
+    if not e then return nil end
+    self._hits = self._hits + 1
+    self:_szTouch(key, e)
+    return e.bb
+end
+
+function ScaledCoverCache:putSized(fp, w, h, bb, tag)
+    if not fp or fp == "" or not bb then return bb end
+    if not self._sz then self:_szReset() end
+    local key = _sizedKey(fp, w, h, tag)
+    local e = self._sz[key]
+    if e then
+        -- Already kept: use that one (the caller's copy is theirs to drop).
+        self:_szTouch(key, e)
+        return e.bb
+    end
+    -- Image contrast, once per buffer: a copy marked as made from a boosted
+    -- cover (ImageContrast.derive) is left alone.
+    local ok_ic, ImageContrast = pcall(require, "lib/bookshelf_image_contrast")
+    if ok_ic and ImageContrast then ImageContrast.boostImage(bb) end
+    e = { bb = bb, bytes = _bbBytes(bb) }
+    self._sz[key] = e
+    self._sz_n = self._sz_n + 1
+    self._sized_bytes = self._sized_bytes + e.bytes
+    self:_szTouch(key, e)
+    local budget = self:sizedBudget()
+    local q = self._sz_q
+    while self._sized_bytes > budget and self._sz_n > 1 and self._sz_head <= #q do
+        local it = q[self._sz_head]
+        q[self._sz_head] = false
+        self._sz_head = self._sz_head + 1
+        local x = self._sz[it[1]]
+        if x and x.t == it[2] and it[1] ~= key then self:_szRemove(it[1]) end
+    end
+    return bb
+end
+
 -- dropMemory() -- forget every cover held in memory, keeping the disk copies
 -- (Image contrast's boost changed: the next paint reads them back and boosts
 -- them at the new strength). The widgets on screen still hold their buffers,
 -- so they are counted as orphans for the next reclaim rather than freed.
 function ScaledCoverCache:dropMemory()
+    self:_szReset()
     self._orphan_bytes = (self._orphan_bytes or 0) + (self._bytes or 0)
     self._cache = {}
     self._order = {}
@@ -422,12 +635,21 @@ function ScaledCoverCache:drop(filepath)
         pcall(D.drop, filepath)
         self._disk_miss[filepath] = true
     end
+    -- Nor written back afterwards from a copy still waiting (_queueWrite).
+    self:_cancelWrite(filepath)
     -- The hero tier stashes hero-height copies of the same source bytes;
     -- every drop() caller means "re-decode next time", so a stashed copy
     -- would resurrect the old art. One funnel keeps the two in step.
     pcall(function()
         require("lib/bookshelf_hero_tier"):drop(filepath)
     end)
+    -- Its sized copies (getSized), for the same reason.
+    if self._sz then
+        local prefix = SIZED .. filepath .. "|"
+        for key in pairs(self._sz) do
+            if key:sub(1, #prefix) == prefix then self:_szRemove(key) end
+        end
+    end
     if self._cache[filepath] == nil then return end
     self._bytes = self._bytes - (self._sizes[filepath] or 0)
     if self._bytes < 0 then self._bytes = 0 end
@@ -461,8 +683,11 @@ function ScaledCoverCache:clear()
     -- the next launch.
     local D = _disk()
     if D then pcall(D.clear) end
+    for fp in pairs(self._write_bb) do self:_cancelWrite(fp) end
+    self._write_q, self._write_bb, self._write_own = {}, {}, {}
     -- Every resident bb is now dropped-but-not-freed; count it so the next
     -- reclaim pass collects rather than waits.
+    self:_szReset()
     self._orphan_bytes = (self._orphan_bytes or 0) + (self._bytes or 0)
     self._cache     = {}
     self._order     = {}

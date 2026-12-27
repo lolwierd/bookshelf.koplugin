@@ -84,7 +84,8 @@ local env = setmetatable({
 local W = {}
 for _i, name in ipairs({ "_shelfChain", "_shelfCrumbCount", "_navDepth", "_navBackTo",
                          "_openShelf", "_enterSubShelf", "_subShelfItems",
-                         "_subShelfCoverFps", "_chipNeighbour", "_subShelfSpill" }) do
+                         "_subShelfCoverFps", "_subShelfMemo", "_chipNeighbour", "_subShelfSpill",
+                         "_goToItem", "_setSpineCursor", "_spineSkip", "_spineListKey", "_spineHist", "_spinePlace" }) do
     W[name] = methodOf(name, env)
 end
 
@@ -96,6 +97,8 @@ local function widget(chip, drill)
     w._clearDpadFocus = function() end
     w._syncPageFromCursor = function() end
     w._rebuild = function(self) self.log[#self.log + 1] = "rebuild:" .. self.chip end
+    w._rebuildRefreshBelowHero = function(self) self:_rebuild() end
+    w._noteBusy = function() end
     w._drillBackTo = function(self, d) self.log[#self.log + 1] = "drill:" .. d end
     return w
 end
@@ -236,8 +239,8 @@ end)
 
 t.test("a sub-shelf's run badge opens it; the editor can hide the + tile", function()
     local sp = io.open("lib/bookshelf_spine_shelf.lua"):read("*a")
-    assert(sp:find("local id = sp.item and sp.item.shelf_subshelf", 1, true), "badge taps do not read the sub-shelf")
-    assert(sp:find("if bk.add_subshelf or bk._series_box then face_out = true end", 1, true), "the + tile is not face-out sized")
+    assert(sp:find("return it and it.shelf_subshelf or nil", 1, true), "badge taps do not read the sub-shelf")
+    assert(sp:find("if bk.add_subshelf or bk._series_box or bk.is_opds_nav then face_out = true end", 1, true), "the + tile is not face-out sized")
     assert(src:find("function(id) bw:_enterSubShelf(id) end", 1, true), "the badge overlay does not open sub-shelves")
     assert(src:find("function(id) bw:_editSubShelf(id) end", 1, true), "a long-press on a badge does not edit the sub-shelf")
     assert(sp:find("function BadgeOverlay:onHold(", 1, true), "the badge overlay takes no long-press")
@@ -284,7 +287,8 @@ t.test("go home climbs out of a shelf of shelves on both paths", function()
     assert(src:find('self.chip = require("lib/bookshelf_tab_model").rootOf(self.chip)', 1, true),
         "a fresh widget's go-home leaves the reader in the sub-shelf")
     local m = io.open("main.lua"):read("*a")
-    assert(m:find("_live_widget.chip = TabModel.rootOf(_live_widget.chip)", 1, true),
+    assert(m:find("local root = TabModel.rootOf(_live_widget.chip)", 1, true)
+        and m:find("_live_widget.chip = root", 1, true),
         "a live widget's go-home leaves the reader in the sub-shelf")
 end)
 

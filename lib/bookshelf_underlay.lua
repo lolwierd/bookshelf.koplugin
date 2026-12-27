@@ -17,7 +17,8 @@ the window first paints over them, and written back when it closes.
   screen is not kept (usually the reader) -- except the sleep screen, which
   is copied whole while the device goes to sleep, when no one is waiting.
 - Each tile is copied once, by the first window to draw on it: that copy
-  is the shelf's.
+  is the shelf's. The sleep screen's whole copy is every tile's, so a
+  window over the sleep screen (a lock screen's PIN pad) copies nothing.
 - If the shelf paints itself while a window is over it, what was copied is
   no longer what it shows: the copies are dropped and closes repaint as
   they always did.
@@ -73,6 +74,11 @@ end
 -- it already kept).
 local function ensure(bb, x, y, w, h)
     if not _valid or not (x and y and w and h) or w <= 0 or h <= 0 then return end
+    -- The sleep screen kept the whole shelf (keepWhole): every tile is kept
+    -- already. Copied again, a tile under a window over the sleep screen
+    -- (a lock screen's PIN pad) is the sleep screen, and the closes put it
+    -- back over the shelf after the whole copy (issue 641).
+    if _tiles.all then return end
     local Screen = screen()
     local sw, sh = Screen:getWidth(), Screen:getHeight()
     local T = M.TILE
@@ -289,11 +295,21 @@ function M.install(bw)
     M._installed = true
     local UIManager = require("ui/uimanager")
     local show, close = UIManager.show, UIManager.close
+    local Own = require("lib/bookshelf_own_windows")
     UIManager.show = function(um, window, ...)
+        -- Whose window it is, asked here: the caller is one frame up from this wrap.
+        local ours = false
+        if _bw and (not _bw._closed or Own.closing()) then ours = Own.calledByUs(um, 1) end
+        local shelf = _bw
         local res = table.pack and table.pack(show(um, window, ...)) or { show(um, window, ...) }
         pcall(function()
             if _bw and not _bw._closed and um:isWidgetShown(_bw) then M.shown(window) end
         end)
+        if ours then
+            pcall(function()
+                if um:isWidgetShown(shelf) then Own.shown(um, window, shelf) end
+            end)
+        end
         return (table.unpack or unpack)(res, 1, res.n or #res)
     end
     UIManager.close = function(um, window, ...)
@@ -303,6 +319,12 @@ function M.install(bw)
             local ok, err = pcall(close, um, window, ...)
             _restoring = false
             if not ok then error(err, 0) end
+            -- What went back is the shelf as the device slept: its clock,
+            -- battery and wifi too. Draw the status again (issue 596).
+            local bw = _bw
+            if sleepScreen(window) and bw and bw._wakeStatusRefresh and um.nextTick then
+                um:nextTick(function() bw:_wakeStatusRefresh() end)
+            end
             return
         end
         return close(um, window, ...)
@@ -321,6 +343,12 @@ function M.install(bw)
             end
         end
     end
+end
+
+-- release(bw): the shelf closed. Forget it (and the pixels kept from under
+-- its dialogs) if it is still the one installed, so it can be collected.
+function M.release(bw)
+    if bw ~= nil and _bw == bw then M._reset() end
 end
 
 function M._debugPieces() return _pieces end

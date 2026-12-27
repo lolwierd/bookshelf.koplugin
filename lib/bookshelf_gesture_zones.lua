@@ -182,6 +182,15 @@ local NEVER_FORWARD = {
     onFlushSettings = true,
     onShow          = true,
     onClose         = true,
+    -- What KOReader's FocusManager makes of the arrows, Press and its hold
+    -- keys: the window's own cursor's business, not that of a list or a book
+    -- under it.
+    onFocusMove     = true,
+    onFocusHalfMove = true,
+    onFocusNext     = true,
+    onFocusPrevious = true,
+    onPress         = true,
+    onHold          = true,
 }
 -- Explicit teardown actions: the "Exit KOReader" / "Restart" Dispatcher
 -- gestures arrive as onExit / onRestart, and both run FileManager:onClose to
@@ -210,6 +219,35 @@ local function carriesGesture(event)
     end
     return false
 end
+local KEY_EVENTS = { onKeyPress = true, onKeyRepeat = true }
+
+-- keyOf(event) -> the key pressed (KOReader's device/key), or nil.
+local function keyOf(event)
+    local key = KEY_EVENTS[event.handler] and event.args and event.args[1]
+    return type(key) == "table" and key or nil
+end
+
+local function isKey(key, names)
+    if type(names) ~= "table" then names = { names } end
+    for _i, n in ipairs(names) do if key[n] then return true end end
+    return false
+end
+
+local function keyGroup(name)
+    local ok, Device = pcall(require, "device")
+    local g = ok and Device and Device.input and Device.input.group
+    return g and g[name] or {}
+end
+
+-- pageKey(event) -> 1 (a page forward button), -1 (back), or nil.
+function GestureZones.pageKey(event)
+    local key = keyOf(event)
+    if not key then return nil end
+    if isKey(key, keyGroup("PgFwd")) then return 1 end
+    if isKey(key, keyGroup("PgBack")) then return -1 end
+    return nil
+end
+
 local function _forwardToHost(host, event, self_widget)
     if NEVER_FORWARD[event.handler] then return false end
     if event._bookshelf_from_broadcast then return false end
@@ -226,9 +264,40 @@ local function _forwardToHost(host, event, self_widget)
     -- nil restores the normal class method; pcall so an error still restores.
     local saved_onClose = rawget(host, "onClose")
     host.onClose = function() return true end
+    -- A key goes to the file browser's own bindings (its menu, Home, the
+    -- hotkeys), never to its file list, which is out of sight: a page button
+    -- pressed in one of our windows turned the hidden list's pages. Back is
+    -- the exception: on the shelf's top level the list answers it, with
+    -- KOReader's exit prompt.
+    local key = keyOf(event)
+    local list = key and not isKey(key, keyGroup("Back")) and host.file_chooser or nil
+    local saved_list = list and rawget(list, "handleEvent")
+    if list then list.handleEvent = function() return false end end
     local ok, consumed = pcall(host.handleEvent, host, event)
+    if list then list.handleEvent = saved_list end
     host.onClose = saved_onClose
     return (ok and consumed) and true or false
+end
+
+-- readerKey(event, parked, Park) -> true to pass a key on to a reader under
+-- our view, false to drop it, "done" when it was answered here. The page
+-- buttons and the arrows would turn the pages of a book nobody can see and
+-- move its place; its menu over the home screen is the file browser's while
+-- the book is only parked (as tryLiveZones does for a touch).
+local function readerKey(event, parked, Park)
+    local key = keyOf(event)
+    if not key then return true end
+    if isKey(key, "Menu") then
+        if not (parked and Park and Park.finishToMenu) then return true end
+        Park.finishToMenu()
+        return "done"
+    end
+    if GestureZones.pageKey(event) then return false end
+    for _m, pressed in pairs(key.modifiers or {}) do
+        if pressed then return true end   -- a hotkey
+    end
+    -- Not Home: it leaves the book.
+    return isKey(key, keyGroup("Back"))
 end
 
 function GestureZones.forwardToFM(event, self_widget)
@@ -301,7 +370,12 @@ end
 -- event that only reaches the top widget; hand it to the live host, with
 -- the guards of forwardToFM / forwardToReader.
 function GestureZones.forwardToLive(event, self_widget, opts)
-    local host = _liveHost(opts and opts.open_book)
+    local host, parked, Park = _liveHost(opts and opts.open_book)
+    if host and keyOf(event) and not host.file_chooser then
+        local pass = readerKey(event, parked, Park)
+        if pass == "done" then return true end
+        if not pass then return false end
+    end
     return _forwardToHost(host, event, self_widget)
 end
 
@@ -364,6 +438,29 @@ function GestureZones.passSideSwipe(event, widget)
     return shelf:handleEvent(event) and true or false
 end
 
+-- takePageKey(event, widget) -> boolean: a page button the window's controls
+-- left turns the window's own pages (widget:onPageKey(1 or -1)), as a side
+-- swipe on it does. A window with no pages keeps the key all the same.
+function GestureZones.takePageKey(event, widget)
+    local dir = GestureZones.pageKey(event)
+    if not dir then return false end
+    if widget.onPageKey then widget:onPageKey(dir) end
+    return true
+end
+
+-- shelfPageKey(widget, dir): a page button in a window that stands over the
+-- shelf to change it (Arrange) turns the shelf's page, as a swipe off the
+-- window does.
+function GestureZones.shelfPageKey(widget, dir)
+    local shelf = GestureZones.shelfBelow(widget)
+    if not shelf then return end
+    if dir > 0 then
+        if shelf.onNextPage then shelf:onNextPage() end
+    elseif shelf.onPrevPage then
+        shelf:onPrevPage()
+    end
+end
+
 -- passSwipesOn(dialog) -> dialog: a stock ButtonDialog (a picker) passes a
 -- side swipe off it to the shelf too, as our own windows do (overlayEvent).
 -- Set on the instance (or the spec it is made from), over the class method.
@@ -395,9 +492,32 @@ end
 --
 -- A side swipe off the window that neither took turns the shelf's page
 -- behind it (passSideSwipe).
+-- isTop(widget): the topmost window that takes input (toasts never stop an
+-- event, so they don't count). UIManager offers an event the top window
+-- leaves to the windows below it too; one reaching the popup that way is not
+-- its to pass on.
+local function isTop(widget)
+    local ok, UIManager = pcall(require, "ui/uimanager")
+    local stack = ok and UIManager and UIManager._window_stack
+    if not stack then return true end
+    for i = #stack, 1, -1 do
+        local w = stack[i].widget
+        if not (type(w) == "table" and w.toast) then return w == widget end
+    end
+    return false
+end
+
 function GestureZones.overlayEvent(widget, event, base, on_window, opts)
     if event.handler == "onGesture" then
         local ev = event.args and event.args[1]
+        -- Not the top window: a gesture the window above left. On a Kindle a
+        -- swipe down from the top comes as a pan then a swipe; the pan opened
+        -- KOReader's menu over the popup, the menu left the swipe, it reached
+        -- the popup underneath and opened a second menu, and the first was
+        -- left open with nothing to close it (maintainer, bookends on PW5).
+        if not isTop(widget) then
+            return base.handleEvent(widget, event) and true or false
+        end
         if on_window then
             local off = ev and ev.pos and not on_window(ev.pos)
             if off and GestureZones.tryLiveZones(ev, opts) then
@@ -410,6 +530,7 @@ function GestureZones.overlayEvent(widget, event, base, on_window, opts)
         return GestureZones.tryLiveZones(ev, opts) and true or false
     end
     if base.handleEvent(widget, event) then return true end
+    if GestureZones.takePageKey(event, widget) then return true end
     return GestureZones.forwardToLive(event, widget, opts)
 end
 

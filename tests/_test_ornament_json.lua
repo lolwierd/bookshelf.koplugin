@@ -283,8 +283,13 @@ t.test("menu: a tap outside closes it; KOReader's gestures work around it", func
     -- KOReader's zones first, off the panel.
     local src = io.open("lib/bookshelf_ornament_menu.lua"):read("*a")
     local to = src:match("function dialog:onTapOutside%(_arg, ges%)(.-)\n    end\n")
-    assert(to and to:find("close()", 1, true) and to:find("not ges.pos:notIntersectWith(r)", 1, true),
+    -- back(): closes it, then returns to the Arrange menu it came from, when
+    -- it came from one (opts.on_back).
+    assert(to and to:find("back()", 1, true) and to:find("not ges.pos:notIntersectWith(r)", 1, true),
         "a tap outside does not close the menu, or a tap on it does")
+    local back = src:match("local function back%(%)(.-)\n    end\n")
+    assert(back and back:find("close()", 1, true) and back:find("opts.on_back", 1, true),
+        "back() does not close the menu, or does not return to Arrange")
     assert(src:find("function dialog:onHoldOutside() return true end", 1, true), "a hold outside closes it")
     local he = src:match("function dialog:handleEvent%(event%)(.-)\n    end\n")
     assert(he and he:find("GZ.overlayEvent(self, event, InputContainer,", 1, true)
@@ -364,12 +369,13 @@ t.test("menu: each nudge takes 10 points on a hold", function()
     assert(nd and nd:find("hold = big(-1), big = big(-1)", 1, true)
            and nd:find("hold = big(1), big = big(1)", 1, true),
         "the steppers have no 10-point step")
-    assert(src:find('kbutton{ glyph = MINUS_GLYPH, glyph_size = FS - 4, text = "10"', 1, true)
-           and src:find('kbutton{ glyph = PLUS_GLYPH, glyph_size = FS - 4, text = "10"', 1, true),
+    assert(src:find('nudgeButton{ sign = -1, text = "10", on_tap = dec.big', 1, true)
+           and src:find('nudgeButton{ sign = 1, text = "10", on_tap = inc.big', 1, true),
         "no -10 / +10 cards")
-    -- One width: the symbols font's pair, not the text minus (maintainer).
-    assert(src:find("local MINUS_GLYPH, PLUS_GLYPH = Kit.MINUS, Kit.PLUS", 1, true),
-        "the minus and plus are not the kit's matched icons")
+    -- One width and one stroke: drawn signs, every nudge the widest's width
+    -- (maintainer).
+    assert(src:find("nudge_w = Kit.nudgeWidth(probes, h)", 1, true), "the nudges are not one width")
+    assert(src:find("width = nudge_w, centre = true, nudge = true", 1, true), "a nudge sizes itself")
     assert(not src:find("Hold a button to step by 10", 1, true), "the hint is back")
     for _i, f in ipairs({ "scale", "pad", "lift" }) do
         assert(src:find('nudger("' .. f .. '")', 1, true), f .. " is not a stepper")
@@ -581,10 +587,12 @@ end)
 
 -- Rapid taps on a nudge were slow: each drew the button pressed (and waited
 -- for the panel), then rebuilt the whole shelf (maintainer, PW5). Nudges act
--- at once with no pressed look, and the shelf is rebuilt once the taps pause.
-t.test("nudges: at once, no pressed look; the shelf rebuilt once the taps pause", function()
+-- at once, and the shelf is rebuilt once the taps pause. Since 2026-12-16 a
+-- nudge is an outline that flashes inverted in a fast refresh as it acts
+-- (Kit.flashThen: no wait for the panel, no tick later).
+t.test("nudges: at once with a fast flash; the shelf rebuilt once the taps pause", function()
     local src = io.open("lib/bookshelf_ornament_menu.lua"):read("*a")
-    assert(src:find("glyph = o.glyph, instant = true,", 1, true), "the steppers still press first")
+    assert(src:find("centre = true, nudge = true,", 1, true), "the steppers are not nudges")
     local rd = src:match("local redraw = M%.held%(function%(soon%)(.-)\n    end%)\n")
     assert(rd and rd:find("UIManager:scheduleIn(M.SETTLE, rebuildShelf)", 1, true), "every nudge rebuilds the shelf")
     assert(src:find("set(field, v, true)", 1, true), "a nudge does not wait")

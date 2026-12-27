@@ -54,6 +54,9 @@ package.loaded["lib/bookshelf_opds_source"] = {
 }
 
 local Editor = dofile("lib/bookshelf_chip_editor.lua")
+-- Arrange's hand-set looks, by shelf id (lib/bookshelf_shelf_looks).
+local looks = {}
+dofile("tests/_fake_shelf_looks.lua")(function(id) return looks[id] end)
 local D = assert(Editor._test, "chip_editor did not expose _test internals")
 
 local helpers = dofile("tests/_helpers.lua")
@@ -68,7 +71,7 @@ local VALID_SORT_KEYS = {
     last_opened = true, date_added = true, percent_read = true,
     read_status = true, read_status_active = true, favorites_first = true, rating = true,
     page_count = true, book_count = true, size = true,
-    collection_order = true,
+    collection_order = true, published = true,
 }
 
 t.test("every SOURCE_SORT_DEFAULTS entry is a non-empty list of {key,reverse}, except fixed-order sources", function()
@@ -114,6 +117,7 @@ t.test("GROUP_KINDS is exactly the expected set", function()
     eq(D.GROUP_KINDS, {
         series = true, authors = true, genres = true,
         tags = true, formats = true, languages = true,
+        decades = true,
     })
 end)
 
@@ -145,6 +149,23 @@ t.test("applySourceDefaults relabels an untouched 'New chip' to the source label
     D.applySourceDefaults(draft)
     -- SOURCE_LABEL.genres() -> _("Genres") -> identity in tests.
     eq(draft.label, "Genres")
+end)
+
+t.test("autoLabel: the name a shelf gets of itself, for the name dialog's Default", function()
+    -- What applySourceDefaults gives a new shelf, whatever its label now.
+    eq(Editor.autoLabel({ source = { kind = "genres" }, label = "My Genres" }), "Genres")
+    eq(Editor.autoLabel({ source = { kind = "author", id = "Ursula K. Le Guin" }, label = "x" }), "Ursula K. Le Guin")
+    eq(Editor.autoLabel({ source = { kind = "folder", id = "/books/Sci-Fi/" }, label = "x" }), "Sci-Fi")
+    -- A registered source names its own shelves (its shelf_name).
+    local Sources = require("lib/bookshelf_sources")
+    local real = Sources.get
+    Sources.get = function(id)
+        if id == "zzsrc" then return { shelf_name = function(src) return "Shelf of " .. tostring(src.list) end } end
+        return real(id)
+    end
+    eq(Editor.autoLabel({ source = { kind = "zzsrc", list = "popular" }, label = "x" }), "Shelf of popular")
+    Sources.get = real
+    eq(Editor.autoLabel({ label = "x" }), nil, "no source: none")
 end)
 
 t.test("applySourceDefaults uses a specific source id as the label", function()
@@ -585,7 +606,19 @@ local function openFaceOut(draft)
         end
         error("no " .. text .. " chip")
     end
-    return { spec = spec, chip = chip,
+    local function block(want)
+        for _i, b in ipairs(spec.page().blocks) do
+            if b.label == want or b.text == want then return b end
+        end
+    end
+    local function hints()
+        local out = {}
+        for _i, b in ipairs(spec.page().blocks) do
+            if b.type == "hint" then out[#out + 1] = b.text end
+        end
+        return table.concat(out, "|")
+    end
+    return { spec = spec, chip = chip, block = block, hints = hints,
              refreshed = function() return refreshed end,
              changes = function() return changes end }
 end
@@ -614,6 +647,148 @@ t.test("face out: All and None are the whole-shelf answers", function()
     eq(draft.spine_face_out, false)
     p.chip("Unread").callback()
     eq(draft.spine_face_out, "unread", "a reason picked after None is not stored on its own")
+end)
+
+t.test("face out: a reason picked over Choose for each book drops its flat books", function()
+    -- Recently added is stored as a set even alone, so whatever the reason
+    -- leaves on the spec is stored with it.
+    local draft = { spine_face_out = { chosen = true, spine = { ["/a"] = true },
+                                       flat = { ["/b"] = true } } }
+    local p = openFaceOut(draft)
+    p.chip("Recently added").callback()
+    local sp = draft.spine_face_out
+    eq(type(sp), "table")
+    assert(sp.recent, "the reason was not stored")
+    eq(sp.chosen, nil); eq(sp.spine, nil)
+    eq(sp.flat, nil, "the books laid flat are kept beside a reason that never reads them")
+end)
+
+-- Arrange books: a card beside Face out on the View mode page (maintainer:
+-- the two side by side, tidily, rather than a card of its own on the front
+-- page). Editor._arrangeCard(draft, arrange) -> the card, or nil.
+local function withUI(fn)
+    local UM = package.loaded["ui/uimanager"]
+    local shown = {}
+    local old_show = UM.show
+    UM.show = function(_s, w) shown[#shown + 1] = w end
+    package.loaded["ui/widget/confirmbox"] = { new = function(_c, o) o.kind = "confirm"; return o end }
+    package.loaded["ui/widget/infomessage"] = { new = function(_c, o) o.kind = "info"; return o end }
+    local ok, err = pcall(fn, shown)
+    UM.show = old_show
+    assert(ok, err)
+end
+
+t.test("arrange card: names what it does, then how many books are set by hand", function()
+    local ctl = { ready = function() return true end, open = function() return true end,
+                  moves = function() return false end }
+    local card = Editor._arrangeCard({}, ctl)
+    eq(card.label, "Arrange books"); eq(card.value, "Face out or lay flat")
+    eq(card.on, false); eq(card.half, true); eq(card.stack, true)
+    eq(card.icon, "\u{E740}", "not Arrange's own arrow, as on the Sort card")
+    ctl.moves = function() return true end
+    eq(Editor._arrangeCard({}, ctl).value, "Move, face out or lay flat", "a collection's shelf moves its books too")
+    looks.p1 = { spine_poses = { ["/a"] = "out", ["/b"] = "flat", ["/c"] = "bogus" } }
+    card = Editor._arrangeCard({ id = "p1" }, ctl)
+    eq(card.value, "2 set by hand"); eq(card.on, true)
+end)
+
+t.test("arrange card: a tap opens Arrange, or says there is nothing to arrange", function()
+    local asked, ready = {}, true
+    local ctl = { moves = function() return false end,
+                  open = function(any) asked[#asked + 1] = any; return ready end }
+    withUI(function(shown)
+        Editor._arrangeCard({}, ctl).callback()
+        eq(asked[1], true, "a collection's shelf in Covers would close onto nothing")
+        eq(#shown, 0)
+        ready = false
+        Editor._arrangeCard({}, ctl).callback()
+        eq(shown[1] and shown[1].text, "Nothing on the page on screen can be set by hand.")
+        ctl.moves = function() return true end
+        Editor._arrangeCard({}, ctl).callback()
+        eq(shown[2] and shown[2].text, "Nothing on the page on screen can be arranged.")
+    end)
+end)
+
+t.test("arrange card: the cross resets the books set by hand, after asking", function()
+    local changed = 0
+    looks.p2 = { spine_poses = { ["/a"] = "spine" } }
+    local draft = { id = "p2" }
+    withUI(function(shown)
+        Editor._arrangeCard(draft, nil, function() changed = changed + 1 end).on_clear()
+        assert(shown[1] and shown[1].ok_callback, "reset without asking")
+        eq(shown[1].text, "Reset every book set by hand to this shelf's Face out?")
+        eq(shown[1].ok_text, "Reset")
+        eq(looks.p2.spine_poses["/a"], "spine", "reset before the answer")
+        shown[1].ok_callback()
+    end)
+    eq(looks.p2.spine_poses, nil)
+    eq(changed, 1, "the reset was not saved")
+end)
+
+t.test("arrange card: away from the shelf on screen, only its count and cross, or none at all", function()
+    looks.p3 = { spine_poses = { ["/a"] = "out" } }
+    local card = Editor._arrangeCard({ id = "p3" }, nil)
+    eq(card.value, "1 set by hand"); eq(card.callback, nil, "a tap that opens nothing")
+    assert(card.on_clear, "old looks can't be cleared")
+    eq(Editor._arrangeCard({}, nil), nil, "a card that does nothing")
+end)
+
+t.test("the editor checks Arrange can open before closing", function()
+    local ctl = editor_src:match("local arrange_ctl = %(opts%.bw and opts%.bw%.chip == tab_id.-\n        } or nil\n")
+    assert(ctl, "the editor's arrange moved")
+    assert(ctl:find("not draft.card_only", 1, true), "offered for a card's own shelf")
+    local open = ctl:match("open = function%(any%)(.-)end,")
+    assert(open, "no open")
+    local check, fin = open:find("_arrangeTarget(any)", 1, true), open:find("finish()", 1, true)
+    assert(check and fin and check < fin, "the editor closes before asking whether Arrange can open")
+    assert(open:find("opts.bw:_arrangeShelf(any)", 1, true))
+    local moves = ctl:match("moves = function%(%)(.-)\n            end,")
+    assert(moves and moves:find('return ok == true or why == "unordered"', 1, true),
+        "Move promised on a shelf sorted another way or boxing its series")
+    assert(not ctl:find("ready = ", 1, true), "an arrange ready() nothing calls")
+    assert(editor_src:find("arrange = arrange_ctl,", 1, true), "View mode does not get the editor's arrange")
+end)
+
+t.test("the front page has no Arrange card, and Face out no book-by-book section", function()
+    assert(not editor_src:find("local arrange_row", 1, true), "the front page still has its own Arrange card")
+    assert(not editor_src:find('_("Face out and lay flat by hand")', 1, true))
+    local fo = editor_src:match("\nfunction Editor:_openFaceOut%b()(.-)\nend\n")
+    assert(fo, "_openFaceOut moved")
+    assert(not fo:find('_("Book by book")', 1, true) and not fo:find('_("Set by hand")', 1, true),
+        "Face out still has its own Set by hand row")
+    assert(editor_src:find("\nfunction Editor:_openFaceOut(draft, on_change)\n", 1, true), "Face out still takes arrange")
+end)
+
+t.test("a source's own defaults are a new shelf's: another list of it keeps the reader's", function()
+    local calls = 0
+    local spec = { new_shelf = function(draft) calls = calls + 1; if draft.series_boxes == nil then draft.series_boxes = true end end }
+    local old = package.loaded["lib/bookshelf_sources"]
+    package.loaded["lib/bookshelf_sources"] = {
+        get = function(k) return k == "fakesrc" and spec or nil end,
+        call = function(sp, fn, ...) return sp[fn](...) end,
+    }
+    local draft = { label = "Mine", source = { kind = "fakesrc", id = "popular" } }
+    D.applySourceDefaults(draft, nil)
+    eq(calls, 1, "a new shelf did not get the source's defaults")
+    eq(draft.series_boxes, true)
+    draft.series_boxes = nil      -- the reader turned series boxes off
+    draft.source = { kind = "fakesrc", id = "seasonal" }
+    D.applySourceDefaults(draft, "fakesrc")
+    eq(calls, 1, "another list of the same source put the defaults back")
+    eq(draft.series_boxes, nil, "series boxes turned back on")
+    D.applySourceDefaults(draft, "library")
+    eq(calls, 2, "a shelf switched to the source did not get its defaults")
+    package.loaded["lib/bookshelf_sources"] = old
+    -- The picks hand in the kind the shelf had BEFORE it.
+    local simple = editor_src:match("local function set_simple%(kind_value%)(.-)\n        end\n")
+    assert(simple, "set_simple moved")
+    local a, b = simple:find("local prev_kind = draft.source and draft.source.kind", 1, true),
+        simple:find("draft.source = { kind = kind_value }", 1, true)
+    assert(a and b and a < b, "the kind is read after the pick replaced it")
+    assert(simple:find("_applySourceDefaults(draft, prev_kind)", 1, true))
+    assert(editor_src:find("local prev = draft.source\n", 1, true)
+        and editor_src:find('_applySourceDefaults(draft, type(prev) == "table" and prev.kind or nil)', 1, true),
+        "a source with its own pick hands in the kind after it")
 end)
 
 t.test("face out: no tap closes the page", function()
@@ -653,27 +828,279 @@ local function openStyle(draft, chrome, section)
     Editor._host = nil
     local p = {}
     function p.blocks() return spec.page().blocks end
-    function p.find(label)
-        for _i, b in ipairs(p.blocks()) do
+    local function findIn(blocks, label)
+        for _i, b in ipairs(blocks) do
             if b.label == label or b.text == label then return b end
         end
+    end
+    -- The Book looks page (a spine shelf's book rows), opened from its row.
+    function p.looksBlocks()
+        local row = findIn(p.blocks(), "Book looks")
+        if not row then return nil end
+        local sub
+        Editor._host = { push = function(sp) sub = sp; return { refresh = function() end } end }
+        row.callback()
+        Editor._host = nil
+        return sub and sub.page().blocks
+    end
+    -- On the page, or else on its Book looks page.
+    function p.find(label)
+        local b = findIn(p.blocks(), label)
+        if b then return b end
+        local looks = p.looksBlocks()
+        return looks and findIn(looks, label) or nil
     end
     function p.changes() return changes end
     return p
 end
+
+-- View mode's first line: Face out and Arrange books side by side, built as
+-- the page lays them out.
+local function indexOf(blocks, label)
+    for i, b in ipairs(blocks) do if b.label == label then return i, b end end
+end
+
+t.test("View mode: Face out and Arrange books side by side, label over value", function()
+    local ctl = { open = function() return true end, moves = function() return false end }
+    local p = openStyle({ view_mode = "spines" }, { arrange = ctl }, "Spines")
+    local blocks = p.blocks()
+    local i, fo = indexOf(blocks, "Face out")
+    local j, ar = indexOf(blocks, "Arrange books")
+    assert(fo and ar, "the pair is missing")
+    eq(j, i + 1, "Arrange books is not right beside Face out")
+    eq(fo.half, true); eq(fo.stack, true); eq(ar.half, true); eq(ar.stack, true)
+    -- Away from the shelf on screen with nothing set by hand: Face out alone,
+    -- across the page as before.
+    p = openStyle({ view_mode = "spines" }, nil, "Spines")
+    i, fo = indexOf(p.blocks(), "Face out")
+    eq(fo.half, nil); eq(fo.stack, nil)
+    eq(indexOf(p.blocks(), "Arrange books"), nil, "a card that does nothing")
+end)
+
+t.test("View mode: Rows, then Face out and Arrange books, then Book looks", function()
+    local ctl = { open = function() return true end, moves = function() return false end }
+    local blocks = openStyle({ view_mode = "spines" }, { arrange = ctl }, "Spines").blocks()
+    local r = indexOf(blocks, "Rows")
+    local f = indexOf(blocks, "Face out")
+    local a = indexOf(blocks, "Arrange books")
+    local l = indexOf(blocks, "Book looks")
+    assert(r and f and a and l, "a row is missing")
+    assert(r < f, "Rows is not above Face out")
+    eq(l, a + 1, "Book looks is not right under Arrange books")
+    -- Without the Arrange card, Book looks follows Face out.
+    blocks = openStyle({ view_mode = "spines" }, nil, "Spines").blocks()
+    eq(indexOf(blocks, "Book looks"), indexOf(blocks, "Face out") + 1)
+end)
+
+t.test("View mode: Face out leaves the books set by hand to the card beside it", function()
+    local ctl = { open = function() return true end, moves = function() return false end }
+    looks.p4 = { spine_poses = { ["/a"] = "out" } }
+    local draft = { id = "p4", view_mode = "spines", spine_face_out = "favorites" }
+    local p = openStyle(draft, { arrange = ctl }, "Spines")
+    eq(select(2, indexOf(p.blocks(), "Face out")).value, "Favorites", "By hand said twice")
+    eq(select(2, indexOf(p.blocks(), "Arrange books")).value, "1 set by hand")
+    -- The front page's summary still says the whole of it.
+    eq(Editor._faceOutText(draft), "Favorites + By hand")
+end)
+
+t.test("View mode: a 6.7.0 Choose for each book shelf's turned books are counted and reset there", function()
+    local ctl = { open = function() return true end, moves = function() return false end }
+    looks.p5 = {}
+    local draft = { id = "p5", view_mode = "spines", spine_face_out = { chosen = true,
+        spine = { ["/a"] = true, ["/b"] = true }, flat = { ["/c"] = true } } }
+    local p = openStyle(draft, { arrange = ctl }, "Spines")
+    local _j, ar = indexOf(p.blocks(), "Arrange books")
+    eq(ar.value, "3 set by hand", "the old shape went uncounted until Face out was opened")
+    eq(draft.spine_face_out, "all", "not moved over to hand-set looks")
+    withUI(function(shown)
+        ar.on_clear(); shown[1].ok_callback()
+    end)
+    eq(looks.p5.spine_poses, nil)
+    local ShelfPoses = dofile("lib/bookshelf_shelf_poses.lua")
+    eq(ShelfPoses.posesOf(draft), nil, "the old sets survived the reset")
+end)
 
 t.test("shelf style: binding and series boxes are independent, applied as picked", function()
     local draft = { view_mode = "spines" }
     local p = openStyle(draft, nil, "Spines")
     p.find("Book binding").on_pick("paperback")
     eq(draft.book_binding, "paperback"); eq(draft.series_boxes, nil)
-    p.find("Series boxes").on_pick(true)
+    p.find("Series boxes").on_pick("cover")
     eq(draft.series_boxes, true); eq(draft.book_binding, "paperback")
     p.find("Book binding").on_pick("hardcover")
     eq(draft.book_binding, nil, "the default binding is stored as absence")
-    p.find("Series boxes").on_pick(false)
+    p.find("Series boxes").on_pick("off")
     eq(draft.series_boxes, nil)
     eq(p.changes(), 4, "a pick was not applied")
+end)
+
+t.test("shelf style: series boxes can be Plain, and an old stored value reads as Cover (577)", function()
+    local draft = { view_mode = "spines" }
+    local p = openStyle(draft, nil, "Spines")
+    eq(p.find("Series boxes").active, "off")
+    p.find("Series boxes").on_pick("plain")
+    eq(draft.series_boxes, "plain")
+    eq(openStyle(draft, nil, "Spines").find("Series boxes").active, "plain")
+    eq(openStyle({ view_mode = "spines", series_boxes = "slipcase" }, nil, "Spines")
+        .find("Series boxes").active, "cover", "a test build's value lost its box")
+end)
+
+-- Issue 503: Covers and List group an opened group's series too, with the
+-- same stored setting; On keeps a Spines style already chosen.
+t.test("shelf style: Covers and List have Series boxes, on or off, the same setting", function()
+    for _i, mode in ipairs({ "covers", "list" }) do
+        local draft = { view_mode = mode }
+        local p = openStyle(draft)
+        local row = p.find("Series boxes")
+        assert(row, mode .. " has no Series boxes")
+        eq(row.active, false)
+        row.on_pick(true)
+        eq(draft.series_boxes, true)
+        eq(openStyle(draft).find("Series boxes").active, true)
+        p.find("Series boxes").on_pick(false)
+        eq(draft.series_boxes, nil)
+        draft.series_boxes = "plain"
+        openStyle(draft).find("Series boxes").on_pick(true)
+        eq(draft.series_boxes, "plain", mode .. " On lost the Spines page's style")
+    end
+end)
+
+t.test("shelf style: an Auto level's card says when Covers or List has series boxes", function()
+    local draft = { view_mode = "auto", series_boxes = true }
+    local descs = {}
+    for _i, b in ipairs(openStyle(draft).blocks()) do
+        if b.type == "option" and b.desc then descs[#descs + 1] = b.desc end
+    end
+    assert(#descs == 2, "no level cards")
+    for _i, d in ipairs(descs) do
+        assert(d:find("series boxes", 1, true), "a level card left series boxes out: " .. d)
+    end
+end)
+
+t.test("shelf style: series boxes can be Spines, stored as its own value", function()
+    local draft = { view_mode = "spines" }
+    local p = openStyle(draft, nil, "Spines")
+    p.find("Series boxes").on_pick("spines")
+    eq(draft.series_boxes, "spines")
+    eq(openStyle(draft, nil, "Spines").find("Series boxes").active, "spines")
+    p.find("Series boxes").on_pick("cover")
+    eq(draft.series_boxes, true)
+end)
+
+t.test("editor_offers_lay_flat", function()
+    local draft = { view_mode = "spines" }
+    local p = openStyle(draft, nil, "Spines")
+    local row = p.find("Series boxes")
+    local label
+    for _i, it in ipairs(row.items) do if it.key == "flat" then label = it.label end end
+    eq(label, "Lay flat")
+    row.on_pick("flat")
+    eq(draft.series_boxes, "flat")
+    eq(openStyle(draft, nil, "Spines").find("Series boxes").active, "flat")
+    p.find("Series boxes").on_pick("spines")
+    eq(draft.series_boxes, "spines")
+end)
+
+t.test("shelf style: Book sizes stores only Equal height and Same", function()
+    local draft = { view_mode = "spines" }
+    local p = openStyle(draft, nil, "Spines")
+    eq(p.find("Book sizes").active, "varied")
+    local keys = {}
+    for i, it in ipairs(p.find("Book sizes").items) do keys[i] = it.key end
+    eq(table.concat(keys, " "), "varied height same")
+    p.find("Book sizes").on_pick("height")
+    eq(draft.spine_same_size, "height")
+    eq(openStyle(draft, nil, "Spines").find("Book sizes").active, "height")
+    p.find("Book sizes").on_pick("same")
+    eq(draft.spine_same_size, true)
+    p.find("Book sizes").on_pick("varied")
+    eq(draft.spine_same_size, nil)
+end)
+
+-- ── Untidy shelf ───────────────────────────────────────────────────────────
+-- One bar after Book sizes: Off, Spines (the books lean), Stacks (the
+-- stacks twist) or Both. Stored as tab.spine_untidy = "lean", "stacks" or
+-- "both", and nil for Off.
+
+-- The shelf's own readers of the setting, so what the editor writes is
+-- checked against what the shelf reads rather than against a copy of it.
+local function realLeanFor() return helpers.realSpineShelfFn("leanFor") end
+local function realTwistFor() return helpers.realSpineShelfFn("twistFor") end
+
+t.test("shelf style: Untidy shelf is a bar right after Book sizes, reading Off", function()
+    local draft = { view_mode = "spines" }
+    local p = openStyle(draft, nil, "Spines")
+    local i = indexOf(p.looksBlocks(), "Book sizes")
+    local j, row = indexOf(p.looksBlocks(), "Untidy shelf")
+    assert(i and j, "Book sizes or Untidy shelf is missing")
+    eq(j, i + 1, "Untidy shelf is not right after Book sizes")
+    eq(row.type, "segmented")
+    local keys, labels = {}, {}
+    for n, it in ipairs(row.items) do keys[n] = it.key; labels[n] = it.label end
+    eq(table.concat(keys, " "), "off lean stacks both")
+    eq(table.concat(labels, " "), "Off Spines Stacks Both")
+    eq(row.active, "off")
+    eq(draft.spine_untidy, nil, "laying the page out gave the shelf the setting")
+end)
+
+t.test("shelf style: Untidy shelf is a spine shelf's alone", function()
+    assert(not openStyle({ view_mode = "covers" }).find("Untidy shelf"), "offered on Covers")
+    assert(not openStyle({ view_mode = "list" }).find("Untidy shelf"), "offered on List")
+    local auto = { view_mode = "auto", view_level1 = "spines", view_level2 = "covers" }
+    assert(openStyle(auto, nil, "Top level").find("Untidy shelf"), "not on a spine level's page")
+    assert(not openStyle(auto, nil, "Inside folders and stacks").find("Untidy shelf"),
+        "offered on a Covers level's page")
+end)
+
+t.test("Untidy shelf: each segment stores what the shelf reads, Off stores nothing", function()
+    local leanFor, twistFor = realLeanFor(), realTwistFor()
+    local draft = { view_mode = "spines" }
+    local p = openStyle(draft, nil, "Spines")
+    local cases = {
+        { "lean",   "lean",   true,  false },
+        { "stacks", "stacks", false, true },
+        { "both",   "both",   true,  true },
+        { "off",    nil,      false, false },
+    }
+    for n, c in ipairs(cases) do
+        p.find("Untidy shelf").on_pick(c[1])
+        eq(draft.spine_untidy, c[2], c[1] .. " stored the wrong value")
+        eq(leanFor(draft), c[3], c[1] .. ": the shelf's lean does not match")
+        eq(twistFor(draft), c[4], c[1] .. ": the shelf's twist does not match")
+        eq(p.changes(), n, "the change did not reach the shelf behind")
+        eq(openStyle(draft, nil, "Spines").find("Untidy shelf").active, c[1],
+            "the bar does not read back " .. c[1])
+    end
+end)
+
+t.test("Untidy shelf: a stored value shows as its segment", function()
+    local function active(u)
+        return openStyle({ view_mode = "spines", spine_untidy = u }, nil, "Spines").find("Untidy shelf").active
+    end
+    eq(active(nil), "off")
+    eq(active("lean"), "lean")
+    eq(active("stacks"), "stacks")
+    eq(active("both"), "both")
+    eq(active("later"), "off", "a value the shelf ignores reads as on")
+end)
+
+t.test("Untidy shelf: the Spines summary says so when a part is on", function()
+    local function desc(draft)
+        draft.view_mode, draft.view_level1, draft.view_level2 = "auto", "spines", "covers"
+        for _i, b in ipairs(openStyle(draft).blocks()) do
+            if b.type == "option" and b.text:find("Top level", 1, true) == 1 then return b.desc end
+        end
+        error("no Top level card")
+    end
+    assert(not desc({}):find("untidy shelf", 1, true), "an upright shelf reads as untidy")
+    local d = desc({ spine_thickness_pct = 120, spine_same_size = "height",
+        spine_untidy = "lean", book_binding = "paperback" })
+    assert(d:find("120% thick, equal height books, untidy shelf, paperbacks", 1, true),
+        "not beside the book sizes: " .. d)
+    d = desc({ spine_untidy = "stacks" })
+    assert(d:find("untidy shelf", 1, true), "Stacks alone does not read as untidy: " .. d)
+    d = desc({ spine_untidy = "both" })
+    eq(select(2, d:gsub("untidy shelf", "")), 1, "said twice with both parts on: " .. d)
 end)
 
 t.test("shelf style: Author on spine can be turned off and back on (#439)", function()
@@ -684,6 +1111,58 @@ t.test("shelf style: Author on spine can be turned off and back on (#439)", func
     eq(draft.spine_show_author, false)
     p.find("Author on spine").on_pick(true)
     eq(draft.spine_show_author, nil)
+end)
+
+-- Book looks: the books' own rows on a page of their own, so the Spines page
+-- keeps the shelf's choices (maintainer: it had grown crowded).
+t.test("Book looks: the book rows moved off the Spines page onto their own", function()
+    local p = openStyle({ view_mode = "spines" }, nil, "Spines")
+    local main = {}
+    for _i, b in ipairs(p.blocks()) do if b.label then main[b.label] = true end end
+    assert(main["Book looks"], "no Book looks row")
+    for _i, l in ipairs({ "Thickness", "Book sizes", "Untidy shelf", "Book binding",
+                          "Spine colors", "Author on spine" }) do
+        assert(not main[l], l .. " is still on the Spines page")
+        assert(p.find(l), l .. " is not on the Book looks page")
+    end
+    for _i, l in ipairs({ "Face out", "Rows", "Series boxes", "Ornaments" }) do
+        assert(main[l], l .. " left the Spines page")
+    end
+end)
+
+t.test("Spine colors: Cover stores nothing, the others their mode", function()
+    local draft = { view_mode = "spines" }
+    local p = openStyle(draft, nil, "Spines")
+    local row = p.find("Spine colors")
+    eq(row.active, "cover")
+    local keys = {}
+    for i, it in ipairs(row.items) do keys[i] = it.key end
+    eq(table.concat(keys, " "), "cover rainbow ombre random one")
+    for _i, k in ipairs({ "rainbow", "ombre", "random", "one" }) do
+        p.find("Spine colors").on_pick(k)
+        eq(draft.spine_colors, k)
+        eq(openStyle(draft, nil, "Spines").find("Spine colors").active, k)
+    end
+    p.find("Spine colors").on_pick("cover")
+    eq(draft.spine_colors, nil, "the default is stored as absence")
+end)
+
+t.test("Spine colors: a Color row for Ombre and One color only", function()
+    for mode, want in pairs({ cover = false, rainbow = false, random = false, ombre = true, one = true }) do
+        local draft = { view_mode = "spines", spine_colors = mode ~= "cover" and mode or nil }
+        local row = openStyle(draft, nil, "Spines").find("Color")
+        eq(row ~= nil, want, mode)
+    end
+    local row = openStyle({ view_mode = "spines", spine_colors = "one", spine_color_hex = "#112233" },
+        nil, "Spines").find("Color")
+    eq(row.value, "#112233")
+end)
+
+t.test("Spine colors: the summaries name a mode other than Cover", function()
+    local p = openStyle({ view_mode = "spines", spine_colors = "rainbow" }, nil, "Spines")
+    assert(p.find("Book looks").value:find("rainbow spines", 1, true), p.find("Book looks").value)
+    p = openStyle({ view_mode = "spines" }, nil, "Spines")
+    assert(not p.find("Book looks").value:find("spine", 1, true), p.find("Book looks").value)
 end)
 
 t.test("shelf style: ornaments step through four stops", function()
@@ -738,6 +1217,14 @@ t.test("shelf style: under Auto, each listing level's card has its own numbers",
     eq(inside.find("Rows").value, "6", "an unset Level 2 number does not show Level 1's")
     inside.find("Rows").on_inc()
     eq(draft.list_rows_l2, 7); eq(draft.list_rows, 6)
+end)
+
+t.test("the editor's no-spines flag comes from the source's own answer (588)", function()
+    local src = io.open("lib/bookshelf_chip_editor.lua"):read("*a")
+    assert(src:find("is_opds = is_opds_src or no_spines_src,", 1, true),
+        "the editor withholds Spines from every fetch-mode source")
+    assert(src:find("and not Sources.spinesOk(draft.source.kind)", 1, true),
+        "the editor does not ask the source whether it can stand as spines")
 end)
 
 t.test("shelf style: a spines shelf whose source became a catalogue shows covers", function()
@@ -847,6 +1334,193 @@ t.test("Move to says why when there is nowhere to move", function()
     assert(not body:find("hasSource() and canMove()", 1, true), "Move to is greyed again when there is nowhere to go")
     assert(body:find("if canMove() then return moveShelf() end", 1, true), "a tap no longer moves when it can")
     assert(body:find("Shelf of shelves", 1, true), "no hint about how to make somewhere to move to")
+end)
+
+-- ── A shelf of the reader's own (issue 390) ────────────────────────────────
+-- It is a KOReader collection shown as a shelf, so it needs nothing of its
+-- own in these tables: the source page offers to make one.
+
+t.test("the source page offers a shelf of the reader's own, made as a collection", function()
+    local ed = io.open("lib/bookshelf_chip_editor.lua"):read("*a")
+    -- "Your own collection" since (maintainer: the shelf is a collection).
+    assert(ed:find('text = _("Your own collection")', 1, true), "no option on the source page")
+    eq(D.SOURCE_SORT_DEFAULTS.curated, nil, "a second kind for what a collection already is")
+end)
+
+t.test("choosing a collection points the shelf at it; a shelf being made opens as spines", function()
+    local draft = { label = "New shelf", source = { kind = "none" }, pending = true }
+    Editor._useCollection(draft, "Beach reads")
+    eq(draft.source.kind, "collection"); eq(draft.source.id, "Beach reads")
+    eq(draft.sort_priority[1].key, "collection_order")
+    eq(draft.label, "Beach reads", "the shelf did not take the collection's name")
+    eq(draft.view_mode, "spines", "a shelf being made opens as spines")
+    eq(draft.spine_face_out, "all",
+        "a shelf being made stands every book out; Arrange turns any one")
+    -- No dealt ornaments: pinned pieces are how one is arranged (maintainer),
+    -- as a shelf made from a book's Add to a shelf.
+    eq(draft.ornament_frequency, 0, "a new collection shelf deals ornaments")
+
+    -- An existing shelf keeps its view.
+    local draft3 = { label = "Kept", source = { kind = "library" }, view_mode = "list" }
+    Editor._useCollection(draft3, "TBR")
+    eq(draft3.source.id, "TBR")
+    eq(draft3.view_mode, "list")
+    eq(draft3.spine_face_out, nil)
+    eq(draft3.ornament_frequency, nil, "an existing shelf's ornaments changed")
+end)
+
+-- ── Hand-ordered shelves: one way in, an Arrange button, Choose for each book ──
+
+local SRC = io.open("lib/bookshelf_chip_editor.lua"):read("*a")
+
+t.test("the Source page has one way to a collection, on Your own collection", function()
+    -- Maintainer: "A collection" under Just one and "Your own shelf" led to
+    -- the same list. Then: no buttons on the card; it opens the collections
+    -- list, which can make one and choose one, and sits under the Home cards.
+    local page = SRC:match("\nfunction Editor:_pickSource%b()(.-)\nend\n")
+    assert(page, "_pickSource moved")
+    assert(not page:find('oneChip("collection"', 1, true), "A collection is back under Just one")
+    assert(not page:find('one("collection"', 1, true), "Collection is back on a module's source page")
+    local card = page:match('add%({ type = "option", text = _%("Your own collection"%)(.-)\n        }%)\n')
+    assert(card, "no Your own collection card")
+    assert(not card:find("links", 1, true), "the card has buttons again")
+    assert(card:find("callback = open_collection_picker", 1, true), "the card does not open the collections list")
+    local picker = page:match("local function open_collection_picker%(%)(.-)\n    end\n")
+    assert(picker, "no open_collection_picker")
+    assert(picker:find("CollectionManager\").show", 1, true) or picker:find('collection_manager").show', 1, true),
+        "not the collections list")
+    assert(picker:find("on_pick", 1, true) and picker:find("over", 1, true), "not a page that chooses")
+    local at_card = page:find('text = _("Your own collection")', 1, true)
+    local at_home = page:find('text = _("Home (folders)")', 1, true)
+    local at_chips = page:find('chip("recent"', 1, true)
+    assert(at_home < at_card and at_card < at_chips, "the card is not directly under the Home cards")
+end)
+
+-- Maintainer, PW5: the Source page was too tall. "Just one" drops its "A"s,
+-- and the folder card goes there as two of its buttons.
+t.test("Just one: plain names, and a folder there instead of a card of its own", function()
+    local page = SRC:match("\nfunction Editor:_pickSource%b()(.-)\nend\n")
+    local just = page:match('add%({ type = "heading", text = _%("Just one"%) }%)\n            add%({ type = "chips", items = {(.-)} }%)')
+    assert(just, "no Just one row")
+    for _i, s in ipairs({ '_("Folder")', '_("Flattened folder")', 'C_("one series", "Series")', '_("Author")', '_("Genre")',
+            '_("Format")', '_("Rating")', '_("Language")', '_("Decade")' }) do
+        assert(just:find(s, 1, true), s .. " missing from Just one")
+    end
+    assert(not just:find('_("A ', 1, true) and not just:find('_("An ', 1, true), "an article left")
+    assert(just:find('oneChip("folder", _("Folder"), function() open_folder_picker("folder") end)', 1, true))
+    assert(just:find('oneChip("folder_flat", _("Flattened folder"), function() open_folder_picker("folder_flat") end)', 1, true))
+    assert(not page:find('add({ type = "option", text = _("A folder"), icon', 1, true), "the folder card is still there")
+end)
+
+t.test("_handOrdered: a real collection shown in its own order first", function()
+    local saved = package.loaded["lib/bookshelf_collection_order"]
+    package.loaded["lib/bookshelf_collection_order"] = { exists = function(n) return n == "TBR" end }
+    local function d(kind, id, key)
+        return { source = { kind = kind, id = id }, sort_priority = { { key = key }, { key = "title" } } }
+    end
+    eq(Editor._handOrdered(d("collection", "TBR", "collection_order")), "TBR")
+    eq(Editor._handOrdered(d("collection", "TBR", "title")), nil, "sorted another way")
+    eq(Editor._handOrdered(d("collection", "sci-fi", "collection_order")), nil, "a pinned tag: nothing to arrange")
+    eq(Editor._handOrdered(d("library", nil, "collection_order")), nil)
+    eq(Editor._handOrdered({ source = { kind = "collection", id = "TBR" } }), nil)
+    eq(Editor._handOrdered(nil), nil)
+    package.loaded["lib/bookshelf_collection_order"] = saved
+end)
+
+t.test("a hand-ordered shelf has an Arrange button inside its Sort card", function()
+    local main = SRC:match("local sort_row\n(.-)\n        %-%- Source %+ Filters row")
+    assert(main, "the Sort row moved")
+    local act = main:match("local function arrangeShelf%(coll_id%)(.-)\n            end\n")
+    assert(act, "no one way to the arranging")
+    -- The shelf on screen is arranged where it stands; any other as a list.
+    assert(act:find("bw:_curatedArrangeShelf()", 1, true))
+    assert(act:find("finish()", 1, true), "the editor stays over the shelf being arranged")
+    assert(act:find('.arrange(coll_id, onArranged)', 1, true), "nothing for a shelf that is not on screen")
+    -- Inside the card (maintainer), not a card of its own beside it.
+    assert(main:find("sort_card.inner = {", 1, true), "the button is not the Sort card's own")
+    assert(main:find("sort_row = { sort_card }", 1, true), "a second card beside Sort")
+    assert(not main:find("narrow = true", 1, true))
+    -- The crossed arrows (maintainer): a pencil read as "edit the sort".
+    assert(main:find('icon = "\\u{E740}"', 1, true), "not the move icon")
+    assert(main:find("callback = function() arrangeShelf(hand_id) end", 1, true))
+end)
+
+t.test("a hand-ordered shelf's Sort card names its order alone", function()
+    -- Maintainer: "Collection order, Opened" asked why Opened was there. The
+    -- second level only orders a collection KOReader stores no order for;
+    -- under a hand order no two books tie, so it never acts.
+    local text = SRC:match("local function _sortButtonText%(d%)(.-)\n        end\n")
+    assert(text, "_sortButtonText moved")
+    assert(text:find("if i > 1 and hand then break end", 1, true), "levels that never act are named on the card")
+    assert(text:find("local hand = Editor._handOrdered(d) ~= nil", 1, true))
+end)
+
+t.test("a card's own button sits inside it and takes its own tap", function()
+    local build = SRC:match("local function buildCards%(rows, layout, as_choice%)(.-)\n        return rows_vg")
+    assert(build, "buildCards moved")
+    assert(build:find("local taken = c.inner and (inner_sz + inner_gap) or 0", 1, true),
+        "the card's text runs under its button")
+    assert(build:find("on_tap = b.c.inner.callback", 1, true))
+    assert(build:find("if inner_btn then focus[#focus + 1] = inner_btn end", 1, true), "out of the keys' reach")
+    assert(not build:find("c.narrow", 1, true), "the narrow card went with its one user")
+end)
+
+t.test("the Sort page's Edit collection order goes where the Sort card's button goes", function()
+    assert(SRC:find("function() rebuild() end, arrangeShelf)", 1, true),
+        "the Sort page is not handed the editor's way to the shelf")
+    -- pickerFor sets the stubs up; the page is opened again with the hook.
+    local _d, calls = pickerFor({ kind = "collection", id = "discworld" })
+    local went, row
+    local BD = package.loaded["ui/widget/buttondialog"]
+    local captured
+    BD.new = function(_self, o) captured = o; return o end
+    Editor:_openSort({ source = { kind = "collection", id = "discworld" }, sort_priority = {} },
+        nil, calls.on_arranged, nil, function(id) went = id end)
+    for _i, r in ipairs(captured.buttons) do
+        if r[2] and r[2].text and r[2].text:find("Edit collection order", 1, true) then row = r end
+    end
+    assert(row, "no Edit collection order button")
+    calls.arranged = nil
+    row[2].callback()
+    eq(went, "discworld", "the editor's arrange was not called")
+    eq(calls.arranged, nil, "the list opened as well")
+end)
+
+t.test("Face out: Choose for each book is gone; a shelf set to it reads as All books", function()
+    local SS = package.loaded["lib/bookshelf_spine_shelf"]
+    if SS and SS.faceOutSpec and SS.faceOutSpec({ chosen = true }).chosen then
+        eq(Editor._faceOutText({ spine_face_out = { chosen = true, spine = { ["/a"] = true } } }), "All books")
+    end
+    local page = SRC:match("\nfunction Editor:_openFaceOut%b()(.-)\nend\n")
+    assert(page:find("Editor._fromChosen(draft)", 1, true), "an old shelf is not converted on opening")
+    assert(not SRC:find('_("Choose for each book")', 1, true), "still offered")
+    assert(page:find("n.chosen, n.spine, n.flat = nil, nil, nil", 1, true),
+        "a reason ticked on top of an old choice is stored but never read")
+end)
+
+-- A reader asked for Favorites in the order they arranged it: it is a
+-- KOReader collection, so its Sort page offers Collection order too.
+t.test("a Favorites shelf's Sort page offers Collection order", function()
+    local src = io.open("lib/bookshelf_chip_editor.lua"):read("*a")
+    assert(src:find('if kind == "collection" or kind == "favorites" then', 1, true),
+        "Collection order is offered to collection shelves only")
+end)
+
+t.test("sortLine names a shelf's first sort as the Sort card does", function()
+    local line = Editor.sortLine({ source = { kind = "library" }, sort_priority = { { key = "title" } } })
+    eq(line, "Shelf sort: Title")
+    assert(not line:find(",", 1, true), "more than the first level: " .. line)
+    local rev = Editor.sortLine({ source = { kind = "library" }, sort_priority = { { key = "title", reverse = true } } })
+    assert(rev ~= line and rev:find("(", 1, true), "the direction is not named: " .. tostring(rev))
+    eq(Editor.sortLine({ sort_priority = {} }), nil)
+    eq(Editor.sortLine(nil), nil)
+end)
+
+t.test("the Ornaments switch's first stop says pinned ornaments still stand", function()
+    local o = editor_src:match("local ORN_STOPS = (%b{})")
+    assert(o, "the ornament stops moved")
+    assert(o:find('{ 0, _("Pinned only") }', 1, true), "the first stop reads as no ornaments at all")
+    assert(not o:find('_("None")', 1, true))
 end)
 
 t.done()

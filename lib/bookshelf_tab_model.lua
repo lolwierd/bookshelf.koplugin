@@ -171,9 +171,16 @@ end
 -- save(tabs): persist a tab list. Caller is responsible for ordering and
 -- well-formedness; this function does NO validation beyond writing.
 function TabModel.save(tabs)
+    TabModel._generation = TabModel._generation + 1
     BookshelfSettings.save(STORAGE_KEY, tabs)
     BookshelfSettings.flush()
 end
+
+-- generation() -> a number that changes on every save: a shelf was added,
+-- removed, moved or edited. For what is worked out from the shelves' own
+-- definitions and kept between rebuilds.
+TabModel._generation = 0
+function TabModel.generation() return TabModel._generation end
 
 -- saveDeferred(tabs): the same write with no flush, for a hot path.
 --
@@ -185,6 +192,7 @@ end
 -- durability rides the shared nav-flush debounce and every close / suspend /
 -- onFlushSettings boundary, exactly as the column nudge does.
 function TabModel.saveDeferred(tabs)
+    TabModel._generation = TabModel._generation + 1
     BookshelfSettings.saveDeferred(STORAGE_KEY, tabs)
 end
 
@@ -332,6 +340,10 @@ function TabModel.removeTree(tabs, id)
     for i = #tabs, 1, -1 do
         if doomed[tabs[i].id] then table.remove(tabs, i) end
     end
+    -- Their Arrange looks go too: a new shelf may be given the id.
+    for gone in pairs(doomed) do
+        pcall(function() require("lib/bookshelf_shelf_looks").dropShelf(gone) end)
+    end
 end
 
 -- isSibling(a, b) -> true when two records sit at the same level (same
@@ -395,8 +407,11 @@ end
 -- the editor any other way removes it (bookshelf_chip_editor).
 TabModel.NO_SOURCE = "none"
 function TabModel.newTab(tabs, label)
+    local id = TabModel.newId(tabs)
+    -- Nothing left over from a shelf that had the id before.
+    pcall(function() require("lib/bookshelf_shelf_looks").dropShelf(id) end)
     return {
-        id            = TabModel.newId(tabs),
+        id            = id,
         label         = label,
         source        = { kind = TabModel.NO_SOURCE },
         filter        = {},

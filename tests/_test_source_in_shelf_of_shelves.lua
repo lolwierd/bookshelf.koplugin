@@ -129,7 +129,7 @@ end)
 -- not change, so the listener expires it (keeping the entry: a same-list
 -- refetch keeps its ornament deal). The listener body, run for real.
 t.test("sourceChanged expires the spine shelf's fetch cache before redrawing", function()
-    local cb = src:match('onChanged%("widget", (function%(id%).-\n    end)%)')
+    local cb = src:match('self%._on_source_changed = (function%(id%).-\n    end)\n')
     assert(cb, "could not find the sourceChanged listener in init - moved?")
     local ticks, order = {}, {}
     local e = env()
@@ -142,6 +142,13 @@ t.test("sourceChanged expires the spine shelf's fetch cache before redrawing", f
     bw._rebuild = function(self)
         order[#order + 1] = "rebuild:at=" .. tostring(self._spine_fetch_cache.at)
     end
+    -- The listener hands over to _redrawForSource (the real one; the page
+    -- signature is _test_source_redraw's to test).
+    local rbody = src:match("\nfunction BookshelfWidget:_redrawForSource%(%)\n(.-)\nend\n")
+    assert(rbody, "_redrawForSource moved")
+    bw._redrawForSource = compile("return function(self)\n" .. rbody .. "\nend", e, "_redrawForSource")()
+    bw._pageDrawSig = function() return nil end
+    bw._holdBackgroundUpdate = function() return false end   -- the shelf is on top
     e.self = bw
     local listener = compile("return " .. cb, e, "listener")()
     listener("komga")

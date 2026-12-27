@@ -425,6 +425,12 @@ local ReviewsModal = FocusManager:extend{
     header_builder = nil,
     on_refresh = nil,   -- optional callback fired by the Refresh button
     on_open    = nil,   -- optional; wires an "Open" footer button (opens the book)
+    book       = nil,   -- optional; the book the header shows (its opening flex)
+    open_text  = nil,   -- optional; that button's label ("Open" when nil)
+    extra_buttons = nil, -- optional { { text, callback }, ... }: a row above
+                        -- the footer's (a source's record: Download and open,
+                        -- Download in the background). Each closes the popup,
+                        -- then acts.
     on_close   = nil,   -- optional callback fired once when the modal is
                         -- genuinely dismissed (NOT on Refresh, which reopens).
                         -- Used to return to the caller (e.g. the book menu)
@@ -537,7 +543,7 @@ function ReviewsModal:init()
     -- keeps showing the popup until the reader's first paint replaces it.
     if self.on_open then
         button_row[#button_row + 1] = {
-            text = _("Open"),
+            text = self.open_text or _("Open"),
             id   = "open",
             callback = function()
                 local cb = self.on_open
@@ -721,15 +727,28 @@ function ReviewsModal:handleEvent(event)
         return InputContainer.handleEvent(self, event)
     end
     if InputContainer.handleEvent(self, event) then return true end
+    if GestureZones.takePageKey(event, self) then return true end
     return GestureZones.forwardToLive(event, self)
 end
 
 -- Build a FRESH footer ButtonTable (zoom -/+, Close, optional Refresh) from the
 -- stored row spec. Fresh each assemble so its focus layout survives merging.
 function ReviewsModal:_buildButtons()
+    local rows = { self._button_row }
+    if type(self.extra_buttons) == "table" and #self.extra_buttons > 0 then
+        local extra = {}
+        for i, b in ipairs(self.extra_buttons) do
+            local cb = b.callback
+            extra[i] = { text = b.text, enabled = b.enabled, callback = function()
+                self:onClose()
+                if cb then cb() end
+            end }
+        end
+        rows = { extra, self._button_row }
+    end
     local bt = ButtonTable:new{
         width       = self.width,
-        buttons     = require("lib/bookshelf_popup_kit").uiFontButtons({ self._button_row }),
+        buttons     = require("lib/bookshelf_popup_kit").uiFontButtons(rows),
         show_parent = self,
     }
     -- Keep a handle on the live table so the Open flow can find the Open
@@ -761,6 +780,7 @@ function ReviewsModal:_buildHeader()
     -- The header's cover frame (stamps its painted dimen): the Open button
     -- flexes it open as feedback while the document loads.
     self._header_cover = inner._cover_thumb
+    self._key_cover = inner._key_cover   -- a stop for the keys (_assemble)
     local frame = FrameContainer:new{
         bordersize     = 0,
         margin         = 0,
@@ -862,16 +882,16 @@ function ReviewsModal:_activeBody()
         local focus = (type(w) == "table") and (w.focus_tables or w.focus_table) or nil
         return w, true, focus
     end
-    if tab and tab.sources and #tab.sources > 1 then
-        -- Multi-source body: a chip bar above its own HTML scroller (built fresh
+    if tab and tab.sources and (#tab.sources > 1 or tab.header_buttons) then
+        -- Multi-source body (or one source with buttons of its own): a chip bar above its own HTML scroller (built fresh
         -- here so a chip switch / font change rebuilds it). Treated like an HTML
         -- tab for cropping (the scroller manages its own painting).
         local body = self:_buildSourcedBody(tab, self.width, self._body_h)
-        -- The source switch's cells as the body's focus row: a fresh table
+        -- The strip's controls as the body's focus row: a fresh table
         -- each time, as merging takes a child's layout away and the body is
         -- kept between switches.
         -- (mergeLayoutInVertical calls disableFocusManagement on it.)
-        local focus = body.seg_rows and { layout = { body.seg_rows[1] },
+        local focus = body.strip_keys and { layout = { body.strip_keys },
             disableFocusManagement = function() end } or nil
         return body, false, focus
     end
@@ -885,6 +905,16 @@ end
 -- switches it and reassembles. Left-inset to align with the body text.
 function ReviewsModal:_buildSourceChips(tab)
     local PopupKit = require("lib/bookshelf_popup_kit")
+    -- tab.header_buttons(modal, tab) -> the tab's own actions at the strip's
+    -- right end (the Description tab's Search online, issue 623). Called on
+    -- every build, so they follow the active source.
+    local buttons = tab.header_buttons and tab.header_buttons(self, tab) or nil
+    if #tab.sources < 2 then
+        -- One source: nothing to switch, the buttons alone.
+        local strip = PopupKit.headerRow{ width = self.width, inset = self._side_pad, buttons = buttons }
+        strip.keys = ReviewsModal._stripKeys(nil, buttons)
+        return strip
+    end
     local items = {}
     for i, src in ipairs(tab.sources) do
         items[i] = { key = i, label = src.label or tostring(i) }
@@ -898,20 +928,58 @@ function ReviewsModal:_buildSourceChips(tab)
             -- The keys' cursor stays on the cell picked, not back to the first.
             local sel = Device:hasDPad() and self.selected and { x = self.selected.x, y = self.selected.y }
             self:_assemble()
-            if sel and self.layout[sel.y] and self.layout[sel.y][sel.x] then
-                self:moveFocusTo(sel.x, sel.y, FocusManager.FORCED_FOCUS)
-            end
+            self:_refocus(sel)
             UIManager:setDirty(self, function() return "ui", self.frame.dimen end)
         end,
     }
     -- On the tab's controls strip; .seg lets a tab with its own button (My
     -- review's Edit, Hardcover's Refresh) build one strip holding both.
-    local strip = PopupKit.headerRow{ width = self.width, inset = self._side_pad, left = seg }
+    local strip = PopupKit.headerRow{ width = self.width, inset = self._side_pad, left = seg,
+        buttons = buttons }
     strip.seg = seg
     -- Its cells, for the keys (the body's focus row): left out, Embedded /
     -- Hardcover could not be reached by key (maintainer, desktop).
     strip.seg_rows = seg_rows
+    strip.keys = ReviewsModal._stripKeys(seg_rows[1], buttons)
     return strip
+end
+
+-- _stripKeys(cells, buttons) -> what the keys can reach on a controls strip,
+-- left to right: the source switch's cells, then the buttons that can act
+-- (Search online was no stop at all, and its results could not be stepped
+-- through). nil with nothing to reach.
+function ReviewsModal._stripKeys(cells, buttons)
+    local out = {}
+    for _i, c in ipairs(cells or {}) do out[#out + 1] = c end
+    for _i, b in ipairs(buttons or {}) do
+        if b.enabled ~= false then out[#out + 1] = b end
+    end
+    return #out > 0 and out or nil
+end
+
+-- _refocus(sel): the keys' cursor back at sel after a rebuild, or on the
+-- nearest stop to its left where the row is shorter now.
+function ReviewsModal:_refocus(sel)
+    local row = sel and self.layout[sel.y]
+    if not (row and #row > 0) then return end
+    self:moveFocusTo(math.min(sel.x, #row), sel.y, FocusManager.FORCED_FOCUS)
+end
+
+-- refreshSources(): a sourced tab's sources (or its buttons) changed -- the
+-- Description tab's online results came in or stepped on: drop the rendered
+-- bodies and rebuild the active tab.
+function ReviewsModal:refreshSources()
+    if self._dismissed then return end
+    -- The body on show is one of the cached ones: freed with them here, so
+    -- _assemble must not free it again.
+    local cur = self._tab_body
+    local cached = cur and cur ~= self.scroll_html and self:_isRetainedBody(cur)
+    self:_freeSourcedCache()
+    if cached then self._tab_body = nil end
+    local sel = Device:hasDPad() and self.selected and { x = self.selected.x, y = self.selected.y }
+    self:_assemble()
+    self:_refocus(sel)
+    UIManager:setDirty(self, function() return "ui", self.frame.dimen end)
 end
 
 -- Free every cached sourced-description body (their MuPDF docs + bbs).
@@ -973,7 +1041,7 @@ function ReviewsModal:_buildSourcedBody(tab, w, h)
         dialog            = self,
     }
     local body = VerticalGroup:new{ align = "left", chips, scroller }
-    body.seg_rows = chips.seg_rows
+    body.strip_keys = chips.keys
     self._sourced_cache[idx] = body
     return body
 end
@@ -1050,6 +1118,12 @@ function ReviewsModal:_assemble()
     -- Focus layout: row of tab cells (if a tab bar), then the body's focusables,
     -- then the footer buttons. Up/Down crosses all three.
     self.layout = {}
+    local cover = self._key_cover
+    if cover then
+        -- The header outlives the rest, so its ring is put out here.
+        cover:handleEvent(Event:new("Unfocus"))
+        self.layout[1] = { cover }
+    end
     if self._tab_row and self._tab_row.focus_cells and #self._tab_row.focus_cells > 0 then
         table.insert(self.layout, self._tab_row.focus_cells)
     end
@@ -1096,32 +1170,30 @@ end
 -- the body's scroll: the keys reached rows below the fold with no way to see
 -- them (maintainer, desktop).
 function ReviewsModal:onFocusMove(args)
-    local r = FocusManager.onFocusMove(self, args)
+    local r = require("lib/bookshelf_popup_kit").sideMove(self, args)
+        or FocusManager.onFocusMove(self, args)
     self:_scrollFocusIntoView()
     return r
 end
 
--- _scrollFocusIntoView(): scroll the body so the focused row shows whole,
--- by as little as that takes, with a margin. Its rect is where it was last
--- painted: inside the scroll a row paints at its place less the offset, so
--- it is off the view when it is above or below the scroll's own rect.
+-- _scrollFocusIntoView(): scroll the body so the focused row shows whole
+-- (Kit.scrollIntoView); the tabs and the footer are not in it.
 function ReviewsModal:_scrollFocusIntoView()
     local scroll, rows = self._focus_scroll, self._body_rows
     if not (scroll and rows and scroll._is_scrollable and scroll.dimen and scroll.dimen.y) then return end
     local sel = self.selected
     if not (sel and sel.y >= rows.from and sel.y <= rows.to) then return end
     local item = self.layout[sel.y] and self.layout[sel.y][sel.x]
-    local d = item and item.dimen
-    if not (d and d.y and d.h) then return end
-    local top, bottom = scroll.dimen.y, scroll.dimen.y + scroll.dimen.h
-    local margin = Space.px(12)
-    local dy = 0
-    if d.y < top then
-        dy = d.y - top - margin
-    elseif d.y + d.h > bottom then
-        dy = d.y + d.h - bottom + margin
-    end
-    if dy ~= 0 then scroll:_scrollBy(0, dy) end
+    require("lib/bookshelf_popup_kit").scrollIntoView(scroll, item)
+end
+
+-- onPageKey(dir): a page button turns the tab's pages where it has them, the
+-- Cover tab's grid (GestureZones.takePageKey). A body that scrolls has
+-- answered it already.
+function ReviewsModal:onPageKey(dir)
+    local pager = self._tab_body and self._tab_body._pager
+    local to = pager and pager.goto_page and pager.page + dir
+    if to and to >= 1 and to <= pager.total_pages then pager.goto_page(to) end
 end
 
 -- _fontSizeKey(): the Store key for the currently active tab's font size.
@@ -1322,12 +1394,15 @@ function ReviewsModal:onCloseWidget()
     -- Reclaim the popup's churned Lua garbage: modal close is an infrequent,
     -- natural boundary, and the book-detail popup allocates a fair amount per
     -- tab/chip/rating interaction. Native resources are already freed above.
-    -- A second later, not now: a full collect of the PW5's ~100 MB heap was
-    -- ~190 ms of the close, ahead of the shelf's repaint under the popup.
-    UIManager:scheduleIn(1, function() collectgarbage("collect") end)
-    UIManager:setDirty(nil, function()
-        return "ui", self.frame.dimen
+    -- In slices once the reader stops (BookshelfWidget.collectSoon), not a
+    -- full collect a second later: that walked the whole heap at once
+    -- (~0.5 s on a PW5), in the way of whatever the reader tapped next.
+    UIManager:scheduleIn(1, function()
+        local ok, BW = pcall(require, "lib/bookshelf_widget")
+        if ok and BW and BW.collectSoon then BW.collectSoon() end
     end)
+    -- Ghostbusters (Anti-ghosting): a flash of just where it was.
+    require("lib/bookshelf_anti_ghost").dirty(nil, "ui", self.frame.dimen, UIManager)
 end
 
 -- _tryPassthrough(ev) -> boolean
@@ -1476,7 +1551,8 @@ function ReviewsModal:_paintOpenFeedback()
     local r = cover and cover.dimen
     if r and r.x and r.w and r.w > 8 and Store.nilOrTrue("open_cover_effect") then
         pcall(function()
-            require("lib/bookshelf_widget").flexCoverOpen(r)
+            require("lib/bookshelf_widget").flexCoverOpen(r,
+                { rtl = require("lib/bookshelf_manga").rtl(self.book) })
         end)
     end
 end

@@ -1457,6 +1457,64 @@ test("searchAll: matches books by title", function()
     assert(r.books[1].title == "Dune")
 end)
 
+test("searchAll: a query in another alphabet matches whatever its case", function()
+    -- string.lower folds ASCII only, so "дюна" never found "Дюна". KOReader's
+    -- util.stringLower does the folding on a device; a stand-in for it here.
+    Repo.invalidateWalkCache()
+    package.loaded["libs/libkoreader-lfs"].dir = function(path)
+        local files = (path == "/lib") and {".", "..", "a.epub", "b.epub"} or {".", ".."}
+        local i = 0; return function() i = i+1; return files[i] end
+    end
+    package.loaded["libs/libkoreader-lfs"].attributes = function(fp, key)
+        if key == "mode" then return "file" end
+        return 0
+    end
+    _G._test_settings  = { home_dir = "/lib", bookshelf_latest_walk_depth = 1 }
+    _G._test_bim_data  = {
+        ["/lib/a.epub"] = { title = "Дюна", authors = "Фрэнк Герберт" },
+        ["/lib/b.epub"] = { title = "Lalka", authors = "Bolesław Prus" },
+    }
+    local fold = { ["Д"] = "д", ["Ł"] = "ł" }
+    local saved_util = package.loaded["util"]
+    package.loaded["util"] = { stringLower = function(str)
+        for upper, lower in pairs(fold) do str = str:gsub(upper, lower) end
+        return str:lower()
+    end }
+    Repo._lower_fold = nil
+    local by_title  = Repo.searchAll("дюна")
+    local polish    = Repo.searchAll("bolesŁaw")
+    -- A query in the book's own capitals matched before and still does.
+    local own_caps  = Repo.searchAll("Дюна")
+    package.loaded["util"] = saved_util
+    Repo._lower_fold = nil
+    assert(#by_title.books == 1 and by_title.books[1].title == "Дюна",
+        "expected Дюна, got " .. #by_title.books)
+    assert(#polish.books == 1 and polish.books[1].title == "Lalka",
+        "expected Lalka, got " .. #polish.books)
+    assert(#own_caps.books == 1)
+end)
+
+test("Repo._lower: ASCII skips the fold; before util.stringLower, Utf8Proc.lowercase", function()
+    local saved_util, saved_u8 = package.loaded["util"], package.loaded["ffi/utf8proc"]
+    local calls = 0
+    -- A KOReader before v2026.07: util has fixUtf8 but no stringLower.
+    package.loaded["util"] = { fixUtf8 = function(str) return str end }
+    package.loaded["ffi/utf8proc"] = {
+        lowercase = function(str) calls = calls + 1; return (str:gsub("Д", "д"):lower()) end,
+        lowercase_dumb = function() error("the per-codepoint fold is too slow for search") end,
+    }
+    Repo._lower_fold = nil
+    local ascii    = Repo._lower("The Strange Case")
+    local ascii_calls = calls
+    local cyrillic = Repo._lower("Дюна")
+    package.loaded["util"], package.loaded["ffi/utf8proc"] = saved_util, saved_u8
+    Repo._lower_fold = nil
+    assert(ascii == "the strange case")
+    assert(ascii_calls == 0, "ASCII went through the Unicode fold")
+    assert(cyrillic == "дюна", "expected дюна, got " .. tostring(cyrillic))
+    assert(calls == 1)
+end)
+
 test("searchAll: matches author groups by name", function()
     Repo.invalidateWalkCache()
     package.loaded["libs/libkoreader-lfs"].dir = function(path)
@@ -2349,6 +2407,59 @@ test("getBySource: a collection keeps its native KOReader order (#441)", functio
         "expected the collection's own order, got " .. got)
 end)
 
+test("getBySource: Favorites can keep its own collection order", function()
+    -- Favorites is a KOReader collection too; a reader asked to see it in
+    -- the order they arranged it. Order set as the REVERSE of alphabetical.
+    _setupResolverLibrary()
+    local rc = package.loaded["readcollection"]
+    local saved = rc.coll.favorites
+    rc.coll.favorites = {
+        ["/lib/novels/charlie.epub"] = { file = "/lib/novels/charlie.epub", order = 1 },
+        ["/lib/comics/bravo.epub"]   = { file = "/lib/comics/bravo.epub",   order = 2 },
+        ["/lib/comics/alpha.epub"]   = { file = "/lib/comics/alpha.epub",   order = 3 },
+    }
+    local list = Repo.getBySource({ kind = "favorites" }, nil,
+                                  { { key = "collection_order", reverse = false } }, 0, 10)
+    rc.coll.favorites = saved
+    _teardownResolverLibrary()
+    local got = {}
+    for i, b in ipairs(list) do got[i] = b.title end
+    got = table.concat(got, ",")
+    assert(got == "Charlie,Bravo,Alpha", "expected the favorites' own order, got " .. got)
+end)
+
+test("a reordered Favorites collection shows its new order (its own cache key)", function()
+    -- A Favorites shelf is cached under "favorites|...", not
+    -- "collection|favorites|...": a reorder (invalidateCollectionCache) has
+    -- to drop it too, or a book moved there stayed put until a refresh.
+    _setupResolverLibrary()
+    local rc = package.loaded["readcollection"]
+    local saved = rc.coll.favorites
+    local function fav(a, b, c)
+        rc.coll.favorites = {
+            ["/lib/novels/charlie.epub"] = { file = "/lib/novels/charlie.epub", order = a },
+            ["/lib/comics/bravo.epub"]   = { file = "/lib/comics/bravo.epub",   order = b },
+            ["/lib/comics/alpha.epub"]   = { file = "/lib/comics/alpha.epub",   order = c },
+        }
+    end
+    local function titles()
+        local list = Repo.getBySource({ kind = "favorites" }, nil,
+                                      { { key = "collection_order", reverse = false } }, 0, 10)
+        local got = {}
+        for i, b in ipairs(list) do got[i] = b.title end
+        return table.concat(got, ",")
+    end
+    fav(1, 2, 3)
+    local first = titles()
+    fav(3, 2, 1)
+    Repo.invalidateCollectionCache(rc.default_collection_name or "favorites")
+    local second = titles()
+    rc.coll.favorites = saved
+    _teardownResolverLibrary()
+    assert(first == "Charlie,Bravo,Alpha", "first: " .. first)
+    assert(second == "Alpha,Bravo,Charlie", "the old order was kept: " .. second)
+end)
+
 test("getBySource: genre kind filters books via BIM keywords->genres mapping", function()
     _setupResolverLibrary()
     -- buildBookMeta maps BIM `keywords` string -> genres array; the genre
@@ -2524,6 +2635,53 @@ test("buildBookMeta: a real embedded title still beats the catalogue's", functio
     _G._test_bim_data = nil
     assert(b.title == "The Goal", "embedded title must win, got " .. tostring(b.title))
     assert(b.is_kindle == true, "identity still re-attached")
+end)
+
+test("buildBookMeta: Kindle source corrections beat converted EPUB embedded metadata", function()
+    local epub = "/cache/kindle.koplugin/cc_custom.epub"
+    local kfx = "/mnt/us/documents/Custom.kfx"
+    local Kindle = dofile("lib/bookshelf_kindle_source.lua")
+    local previous_ds = package.loaded["docsettings"]
+    local ds = {}
+    for k, v in pairs(previous_ds) do ds[k] = v end
+    ds.findCustomMetadataFile = function(_self, path)
+        return path == kfx and "/metadata/custom_metadata.lua" or nil
+    end
+    ds.openSettingsFile = function()
+        return { readSetting = function(_self, key)
+            if key == "custom_props" then return { title = "Corrected Title", authors = "Correct Author" } end
+        end }
+    end
+    package.loaded["docsettings"] = ds
+    package.loaded["lib/bookshelf_kindle_source"] = Kindle
+    Kindle._stat = function() return { mode = "file", size = 12345, modification = 1 } end
+    Kindle._sidecar = function() return { percent_finished = 0.42, status = "reading" } end
+    Kindle._query = function()
+        return { p_uuid = { "custom" }, p_location = { kfx },
+            p_titles_0_nominal = { "Catalog Title" },
+            j_credits = { '[{"name":{"display":"Catalog Author"},"kind":"Author"}]' },
+            p_mimeType = { "application/x-kfx-ebook" } }, 1
+    end
+    Kindle._plugin = function() return {
+        prepareKnownKindlePath = function() return epub end,
+        cache_manager = { getCachePaths = function() return epub end },
+    } end
+    _G._test_bim_data = { [epub] = { title = "Embedded Title", authors = "Embedded Author" } }
+    local ok, result = pcall(function()
+        local shelf = Kindle.listBooks()[1]
+        assert(shelf, "source record missing")
+        return Repo.buildBookMeta(epub)
+    end)
+    package.loaded["docsettings"] = previous_ds
+    package.loaded["lib/bookshelf_kindle_source"] = nil
+    _G._test_bim_data = nil
+    assert(ok, result)
+    assert(result.title == "Corrected Title", "hero ignored source title: " .. tostring(result.title))
+    assert(result.display_title == "Corrected Title", "hero caption differs")
+    assert(result.author == "Correct Author", "hero ignored source author")
+    assert(result.authors[1] == "Correct Author", "hero authors differ")
+    assert(result.filepath == epub and result.kindle_source_path == kfx, "identity changed")
+    assert(result.percent_finished == 0.42, "reading progress changed")
 end)
 
 test("buildBook: leaves an ordinary book untouched when a Kindle library exists", function()
@@ -4794,6 +4952,82 @@ test("getBySource: opds nav folder holding exactly one cached book renders as th
     assert(child.downloaded == nil, "the stored child entry is never flagged downloaded")
 end)
 
+test("getBySource: an opds nav folder whose feed states a count never flattens (#650)", function()
+    -- calibre's author list: an author with one book is still an author.
+    local nav = { filepath = "OPDS://f9/nav/ann", kind = "opds_nav", is_opds_nav = true,
+                  is_remote = true, title = "Ann Abbott", display_title = "Ann Abbott",
+                  nav_item_count = 1, nav_keep_folder = true,
+                  opds = { feed_url = "http://f9/ann" } }
+    local child = { filepath = "OPDS://f9/book1", title = "Her Book", is_remote = true,
+                    opds = { feed_url = "http://f9/ann",
+                             acquisitions = { { type = "application/epub+zip", href = "http://f9/b1.epub" } } } }
+    _opdsFlattenLfsStub()
+    package.loaded["lib/bookshelf_opds_window"] = {
+        load = function(_id, feed_url)
+            if feed_url == "http://f9/ann" then return { entries = { child }, fetched_at = 1 } end
+            return { entries = {}, fetched_at = 1 }
+        end,
+        slice = function(_win, _offset, _limit)
+            if _win and _win.entries and #_win.entries > 0 then
+                local c = {}
+                for k, v in pairs(_win.entries[1]) do c[k] = v end
+                return { c }, 1, false
+            end
+            local copy = {}
+            for k, v in pairs(nav) do copy[k] = v end
+            return { copy }, 1, false
+        end,
+        needsFetch = function() return false end,
+    }
+    package.loaded["lib/bookshelf_opds_covers"] = {
+        cachePath = function() return nil end, cachedPath = function() return nil end,
+    }
+    local list = Repo.getBySource(
+        { kind = "opds", id = "f9", feed_url = "http://f9/authors" }, nil, nil, 0, 10)
+    _opdsFlattenCleanup()
+    assert(list[1].filepath == "OPDS://f9/nav/ann", "the author tile stays a folder, got "
+        .. tostring(list[1].filepath))
+    assert(list[1].is_opds_nav == true, "still a nav record")
+end)
+
+test("getBySource: a category row cached before #650's fix still stays a folder", function()
+    -- Feed pages are stored whole and a re-fetch of the same page keeps the
+    -- stored rows, so an author list browsed on an older version has no
+    -- nav_keep_folder flag. The link still says it is a category.
+    local nav = { filepath = "OPDS://f8/nav/ann", kind = "opds_nav", is_opds_nav = true,
+                  is_remote = true, title = "Ann Abbott", display_title = "Ann Abbott",
+                  opds = { feed_url = "http://f8/opds/author/12" } }
+    local child = { filepath = "OPDS://f8/book1", title = "Her Book", is_remote = true,
+                    opds = { feed_url = "http://f8/opds/author/12",
+                             acquisitions = { { type = "application/epub+zip", href = "http://f8/b1.epub" } } } }
+    _opdsFlattenLfsStub()
+    package.loaded["lib/bookshelf_opds_window"] = {
+        load = function(_id, feed_url)
+            if feed_url == "http://f8/opds/author/12" then return { entries = { child }, fetched_at = 1 } end
+            return { entries = {}, fetched_at = 1 }
+        end,
+        slice = function(_win, _offset, _limit)
+            if _win and _win.entries and #_win.entries > 0 then
+                local c = {}
+                for k, v in pairs(_win.entries[1]) do c[k] = v end
+                return { c }, 1, false
+            end
+            local copy = {}
+            for k, v in pairs(nav) do copy[k] = v end
+            return { copy }, 1, false
+        end,
+        needsFetch = function() return false end,
+    }
+    package.loaded["lib/bookshelf_opds_covers"] = {
+        cachePath = function() return nil end, cachedPath = function() return nil end,
+    }
+    local list = Repo.getBySource(
+        { kind = "opds", id = "f8", feed_url = "http://f8/opds/author/letter/A" }, nil, nil, 0, 10)
+    _opdsFlattenCleanup()
+    assert(list[1].filepath == "OPDS://f8/nav/ann", "the cached author tile stays a folder, got "
+        .. tostring(list[1].filepath))
+end)
+
 test("getBySource: opds nav folder with two cached books stays a folder (and loads the child window once)", function()
     local nav = { filepath = "OPDS://f2/nav/fic", kind = "opds_nav", is_opds_nav = true,
                   is_remote = true, title = "Fiction",
@@ -5534,6 +5768,44 @@ test("getBySource: a plugin's registered source is filtered, sorted and paged (i
     assert(total == 2, "the rating filter keeps two, got " .. tostring(total))
     assert(#list == 1 and list[1].title == "Apple", "sorted by title and paged to one")
     assert(list[1].source_kind == "demo", "records are stamped with their source")
+end)
+
+-- A Spines shelf builds its whole list, and the list-mode branch called the
+-- source's cover hook for every record in it: a Kobo library on Spines copied
+-- every book's cover on every rebuild, to colour spines whose colour was
+-- already kept. On Spines the hook waits until a cover is actually asked for
+-- (Repo.getCoverBB: a spine with no kept colour, a face-out cover).
+test("getBySource: on Spines a source's cover hook runs only when a cover is asked for", function()
+    local Sources = require("lib/bookshelf_sources")
+    local asked = {}
+    Sources.register("kobolike", {
+        api = 1,
+        label = function() return "Kobo-like" end,
+        available = function() return true end,
+        list = function()
+            local out = {}
+            for i = 1, 50 do out[i] = { title = "Book " .. i, filepath = "/kl/" .. i .. ".kepub" } end
+            return out
+        end,
+        cover = function(rec)
+            asked[#asked + 1] = rec.filepath
+            return { cover_of = rec.filepath }, 60, 90
+        end,
+    })
+    Repo.spine_light = true
+    local list = Repo.getBySource({ kind = "kobolike" }, nil, nil, 0, 1000000)
+    Repo.spine_light = nil
+    local whole_list_calls = #asked
+    local bb = Repo.getCoverBB("/kl/7.kepub")
+    -- Covers view still attaches the page's covers as it fetches.
+    asked = {}
+    local page = Repo.getBySource({ kind = "kobolike" }, nil, nil, 0, 10)
+    Sources.unregister("kobolike")
+    assert(#list == 50, "the whole list comes back, got " .. #list)
+    assert(whole_list_calls == 0, "a Spines fetch asked for " .. whole_list_calls .. " covers")
+    assert(list[1].has_cover == true, "a record from a cover-hook source can still face out")
+    assert(type(bb) == "table" and bb.cover_of == "/kl/7.kepub", "the cover is fetched when asked for")
+    assert(#asked == 10 and page[1].cover_bb, "a Covers page attaches its own covers")
 end)
 
 test("getBySource: an unregistered or failing source is an empty shelf, not an error", function()
@@ -6833,6 +7105,450 @@ test("printedPageCount: stable numbers or a p(N) name, never the render", functi
     assert(Repo.printedPageCount(nil) == nil)
     _G._test_docsettings_data = nil
     Repo.invalidateProgressCache()
+end)
+
+-- ============================================================================
+-- getDecades: the Decades shelf groups by the year %published shows
+-- ============================================================================
+
+local function withDecadeLibrary(dates, fn)
+    Repo.invalidateWalkCache()
+    Repo.invalidateSeriesCache()
+    local files = { ".", ".." }
+    local bim = {}
+    for fp in pairs(dates) do
+        files[#files + 1] = fp:match("[^/]+$")
+        bim[fp] = { title = fp:match("([^/]+)%.epub$"), authors = "A" }
+    end
+    package.loaded["libs/libkoreader-lfs"].dir = function(path)
+        local f = (path == "/lib") and files or { ".", ".." }
+        local i = 0; return function() i = i + 1; return f[i] end
+    end
+    package.loaded["libs/libkoreader-lfs"].attributes = function(_fp, key)
+        if key == "mode" then return "file" end; return 0
+    end
+    _G._test_bim_data = bim
+    _G._test_settings = { home_dir = "/lib", bookshelf_latest_walk_depth = 1 }
+    local saved = package.loaded["lib/bookshelf_published"]
+    package.loaded["lib/bookshelf_published"] = {
+        info = function(b) return b and dates[b.filepath] or nil end,
+        forRecord = function(b)
+            local d = b and dates[b.filepath]
+            return d and d ~= false and d:sub(1, 4) or ""
+        end,
+    }
+    local SE = require("lib/bookshelf_sort_engine")
+    if SE.clearPublishedMemo then SE.clearPublishedMemo() end
+    local ok, err = pcall(fn)
+    package.loaded["lib/bookshelf_published"] = saved
+    if SE.clearPublishedMemo then SE.clearPublishedMemo() end
+    Repo.invalidateWalkCache()
+    Repo.invalidateBookCache("test")
+    if not ok then error(err, 0) end
+end
+
+local function names(out)
+    local n = {}
+    for i, g in ipairs(out) do n[i] = g.series_name end
+    return table.concat(n, ",")
+end
+
+test("getDecades: books go in the decade of their year; no year is Unknown", function()
+    withDecadeLibrary({
+        ["/lib/a.epub"] = "1851-10-18",
+        ["/lib/b.epub"] = "1859",
+        ["/lib/c.epub"] = false,
+    }, function()
+        local out, total = Repo.getDecades(10, 0)
+        assert(total == 2, "expected 2 groups, got " .. tostring(total))
+        local by = {}
+        for _i, g in ipairs(out) do by[g.series_name] = g end
+        assert(by["1850s"] and #by["1850s"].books == 2, "1850s should hold 2 books: " .. names(out))
+        assert(by["Unknown"] and #by["Unknown"].books == 1, "Unknown should hold 1 book: " .. names(out))
+    end)
+end)
+
+test("getDecades: newest first or oldest first, Unknown always last", function()
+    withDecadeLibrary({
+        ["/lib/a.epub"] = "1851",
+        ["/lib/b.epub"] = "2016-02-18",
+        ["/lib/c.epub"] = false,
+        ["/lib/d.epub"] = "1923",
+    }, function()
+        local out = Repo.getDecades(10, 0, { { key = "published", reverse = true } })
+        assert(names(out) == "2010s,1920s,1850s,Unknown", "newest first: " .. names(out))
+        out = Repo.getDecades(10, 0, { { key = "published", reverse = false } })
+        assert(names(out) == "1850s,1920s,2010s,Unknown", "oldest first: " .. names(out))
+    end)
+end)
+
+test("getDecades: the tab's default sort is the decade, newest first", function()
+    withDecadeLibrary({
+        ["/lib/a.epub"] = "1851",
+        ["/lib/b.epub"] = "2016",
+        ["/lib/c.epub"] = false,
+    }, function()
+        local out = Repo.getBySource({ kind = "decades" }, nil, nil, 0, 10)
+        assert(names(out) == "2010s,1850s,Unknown", "default order: " .. names(out))
+    end)
+end)
+
+test("one decade: the drill holds that decade's books", function()
+    withDecadeLibrary({
+        ["/lib/a.epub"] = "1851",
+        ["/lib/b.epub"] = "1859-01",
+        ["/lib/c.epub"] = "1923",
+        ["/lib/d.epub"] = false,
+    }, function()
+        local list, total = Repo.getBySource({ kind = "decade", id = "1850" }, nil, nil, 0, 10)
+        assert(total == 2, "expected 2 books in the 1850s, got " .. tostring(total))
+        local _l, unknown = Repo.getBySource({ kind = "decade", id = Repo.DECADE_UNKNOWN }, nil, nil, 0, 10)
+        assert(unknown == 1, "expected 1 book with no year, got " .. tostring(unknown))
+    end)
+end)
+
+test("a decade card sorts by its own year", function()
+    local SE = require("lib/bookshelf_sort_engine")
+    assert(SE.publishedOf({ decade_year = 1850 }) == 1850)
+end)
+
+-- issue 587: books in a series with no series number (manga chapters) came
+-- out in random order: every one tied at 0 ahead of the numbered books, and
+-- nothing broke the tie. Numbered first, then the rest by title.
+test("getSeriesGroups: books with no series number follow by title", function()
+    Repo.invalidateWalkCache()
+    package.loaded["readhistory"].hist = {}
+    _G._test_bim_data = {
+        ["/lib/z.epub"] = { title = "Yotsuba 1",  series = "Yotsuba" },
+        ["/lib/a.epub"] = { title = "Yotsuba 3",  series = "Yotsuba" },
+        ["/lib/m.epub"] = { title = "Yotsuba 2",  series = "Yotsuba" },
+        ["/lib/q.epub"] = { title = "Yotsuba 10", series = "Yotsuba" },
+        ["/lib/n.epub"] = { title = "Omnibus",    series = "Yotsuba #1" },
+    }
+    _G._test_settings = { home_dir = "/lib", bookshelf_latest_walk_depth = 1 }
+    package.loaded["libs/libkoreader-lfs"].dir = function(path)
+        local files = (path == "/lib")
+            and { ".", "..", "z.epub", "a.epub", "m.epub", "q.epub", "n.epub" } or {}
+        local i = 0
+        return function() i = i + 1; return files[i] end
+    end
+    package.loaded["libs/libkoreader-lfs"].attributes = function(_fp, key)
+        if key == "mode" then return "file" end
+        if key == "modification" then return 0 end
+    end
+    local groups = Repo.getSeriesGroups(10)
+    assert(#groups == 1, "expected one series, got " .. #groups)
+    local got = {}
+    for i, b in ipairs(groups[1].books) do got[i] = b.filepath end
+    local want = { "/lib/n.epub", "/lib/z.epub", "/lib/m.epub", "/lib/a.epub", "/lib/q.epub" }
+    assert(table.concat(got, " ") == table.concat(want, " "),
+        "got " .. table.concat(got, " "))
+end)
+
+-- Discussion 590: a "Latest added" shelf filtered by status and sorted by
+-- date built a light record for EVERY book in the library (a BIM read each,
+-- the author split, a custom-metadata stat) before drawing one page; on
+-- 5,900 books on a slow card that was most of the time. A status filter and
+-- a date sort need only the path, the walk's own stat and the sidecar, so
+-- only the page's books are read now. A filter that does read metadata
+-- (genre) still reads every book.
+test("getBySource: a status-filtered, date-sorted Latest reads only the page's books (590)", function()
+    local files = {}
+    for i = 1, 20 do files[i] = string.format("b%02d.epub", i) end
+    _setupWalk(files, { ["b03.epub"] = "complete", ["b04.epub"] = "reading" })
+    local reads = {}
+    local bim = package.loaded["bookinfomanager"]
+    local prev = bim.getBookInfo
+    bim.getBookInfo = function(self, fp, wc) reads[fp] = true; return prev(self, fp, wc) end
+    local ok, err = pcall(function()
+        local list, total = Repo.getBySource({ kind = "latest" },
+            { statuses = { unread = true, reading = true } },
+            { { key = "date_added", reverse = true } }, 0, 4)
+        assert(total == 19, "expected 19 books (all but the finished one), got " .. tostring(total))
+        assert(#list == 4, "expected a page of 4, got " .. #list)
+        for _i, b in ipairs(list) do
+            assert(b.filepath ~= "/lib/b03.epub", "the finished book passed the filter")
+            assert(b.title, "a page book was not read: " .. tostring(b.filepath))
+        end
+        local n = 0
+        for _fp in pairs(reads) do n = n + 1 end
+        assert(n <= 4, "read " .. n .. " books for a page of 4")
+        -- A genre filter reads every book (it needs their genres).
+        Repo.invalidateWalkCache()
+        reads = {}
+        Repo.getBySource({ kind = "latest" },
+            { statuses = { unread = true }, genres = { fantasy = true } },
+            { { key = "date_added", reverse = true } }, 0, 4)
+        n = 0
+        for _fp in pairs(reads) do n = n + 1 end
+        assert(n >= 19, "a genre filter skipped reading books: " .. n)
+    end)
+    bim.getBookInfo = prev
+    _teardownWalk()
+    assert(ok, err)
+end)
+
+-- A shelf keeps pages built ahead, keyed by the data generation: when it
+-- moves, a kept page is stale, and the shelf has to hear of it to build the
+-- page again before the turn finds it stale (PW5: the light-meta refresh a few
+-- seconds after start moved it, and the first turn rebuilt on the spot).
+test("a data generation listener hears every bump, with its owner, until removed", function()
+    local owner, heard = {}, {}
+    Repo.onDataGeneration(owner, function(o) heard[#heard + 1] = o end)
+    Repo.invalidateLightMeta()
+    Repo.invalidateProgressCache()
+    assert(#heard == 2, "listener heard " .. #heard .. " bumps, expected 2")
+    assert(heard[1] == owner, "listener was not passed its owner")
+    Repo.onDataGeneration(owner, nil)
+    Repo.invalidateLightMeta()
+    assert(#heard == 2, "a removed listener still heard a bump")
+end)
+
+test("a failing listener does not stop the bump or the others", function()
+    local a, b, n = {}, {}, 0
+    Repo.onDataGeneration(a, function() error("boom") end)
+    Repo.onDataGeneration(b, function() n = n + 1 end)
+    local g = Repo.dataGeneration()
+    Repo.invalidateLightMeta()
+    Repo.onDataGeneration(a, nil); Repo.onDataGeneration(b, nil)
+    assert(Repo.dataGeneration() == g + 1, "the generation did not move")
+    assert(n == 1, "the second listener did not hear the bump")
+end)
+
+test("cache listeners see the final epoch once, including drops without a generation bump", function()
+    local owner, events = {}, {}
+    Repo.onCacheInvalidation(owner, function(o, event)
+        events[#events + 1] = { owner = o, event = event, epoch = Repo.cacheEpoch() }
+    end)
+    local generation = Repo.dataGeneration()
+    Repo.invalidateBookCache("editor")
+    assert(Repo.dataGeneration() == generation)
+    Repo.invalidateCollectionCache("favorites") -- also drops the favourites cache
+    Repo.invalidateProgressCache("/a.epub")
+    Repo.invalidateStatsCache("/b.epub")
+    Repo.forgetBook("/c.epub")
+    Repo.lightMetaReady({})
+    Repo.comicInfoReady({}) -- also drops the book cache
+    Repo.invalidateWalkCache() -- also drops Calibre metadata
+    Repo.onCacheInvalidation(owner, nil)
+    Repo.invalidateReadStateCache()
+    local expected = { "invalidateBookCache", "invalidateCollectionCache", "invalidateProgressCache",
+        "invalidateStatsCache", "forgetBook", "lightMetaReady", "comicInfoReady", "invalidateWalkCache" }
+    assert(#events == #expected, "got " .. #events .. " notifications")
+    for i, name in ipairs(expected) do
+        local e = events[i]
+        assert(e.owner == owner and e.event.kind == name, name)
+        assert(e.epoch == e.event.epoch and (i == 1 or e.epoch > events[i-1].epoch), name)
+    end
+    assert(events[1].event.reason == "editor" and not events[1].event.filepath)
+    assert(events[2].event.collection == "favorites" and not events[2].event.filepath)
+    assert(events[3].event.filepath == "/a.epub" and events[4].event.filepath == "/b.epub")
+    assert(events[5].event.filepath == "/c.epub")
+    assert(events[8].epoch == Repo.cacheEpoch() - 1, "notified before the nested invalidation")
+end)
+
+test("cache listeners are isolated, replaceable and cannot recursively notify", function()
+    local a, b, calls, old, bad = {}, {}, 0, 0, 0
+    Repo.onCacheInvalidation(a, function() old = old + 1 end)
+    Repo.onCacheInvalidation(a, function(_, event)
+        bad = bad + 1
+        event.kind = "changed"
+        if bad == 1 then Repo.invalidateFavoritesCache() end
+        error("broken listener")
+    end)
+    Repo.onCacheInvalidation(b, function(o, event)
+        if event.kind == "invalidateReadStateCache" then calls = calls + 1 end
+        Repo.onCacheInvalidation(o, nil)
+    end)
+    Repo.invalidateReadStateCache()
+    Repo.invalidateReadStateCache()
+    Repo.onCacheInvalidation(a, nil)
+    assert(old == 0 and bad == 2 and calls == 1)
+end)
+
+test("a failed invalidation still raises and does not silence later notifications", function()
+    local owner, heard = {}, {}
+    Repo.onCacheInvalidation(owner, function(_, e) heard[#heard + 1] = e.kind end)
+    local ok = pcall(Repo.comicInfoReady, 42) -- expects a list of paths
+    Repo.invalidateLightMeta()
+    Repo.onCacheInvalidation(owner, nil)
+    assert(not ok and #heard == 1 and heard[1] == "invalidateLightMeta")
+end)
+
+test("cacheEpoch: every invalidation moves it, favourites and read state included", function()
+    -- The shelf keeps its sub-shelf tiles' book lists while this number
+    -- stands, so an invalidation that left it alone would leave a stale count.
+    local names = {}
+    for name, fn in pairs(Repo) do
+        if type(fn) == "function" and (name:match("^invalidate") or name == "forgetBook") then
+            names[#names + 1] = name
+        end
+    end
+    table.sort(names)
+    assert(#names >= 10, "expected the invalidate* family, found " .. #names)
+    for _i, name in ipairs(names) do
+        local e = Repo.cacheEpoch()
+        pcall(Repo[name], "/no/such/book.epub")
+        assert(Repo.cacheEpoch() > e, name .. " left the cache epoch where it was")
+    end
+    -- a data generation bump is an invalidation too
+    local e = Repo.cacheEpoch()
+    Repo.invalidateLightMeta()
+    assert(Repo.cacheEpoch() > e)
+    -- and a read does not move it
+    e = Repo.cacheEpoch()
+    Repo.dataGeneration()
+    assert(Repo.cacheEpoch() == e, "reading moved the epoch")
+end)
+
+-- ============================================================================
+-- Issue 602: the minutes the Time left sort orders by
+-- ============================================================================
+
+_G._tl_repo = Repo
+-- progress: fp -> { pct, status } (a book with a sidecar); pace: fp -> { pages
+-- in the book, pages timed, seconds over them } as the statistics hold them.
+local function withStats(progress, pace, fn, Repo)
+    Repo = Repo or _G._tl_repo
+    local rp, md, bp, hs = Repo.readProgress, Repo._sidecarMd5, Repo._bookPace,
+        package.loaded["docsettings"].hasSidecarFile
+    local queried = {}
+    package.loaded["docsettings"].hasSidecarFile = function(_self, fp) return progress[fp] ~= nil end
+    Repo.readProgress = function(fp)
+        local p = progress[fp]
+        if p then return p[1], p[2] end
+    end
+    Repo._sidecarMd5 = function(fp) return "md5:" .. fp end
+    Repo._bookPace = function(md5)
+        queried[#queried + 1] = md5
+        local p = pace[md5:sub(5)]
+        if p then return p[1], p[2], p[3] end
+    end
+    Repo.invalidateStatsCache()
+    local ok, err = pcall(fn, queried)
+    Repo.readProgress, Repo._sidecarMd5, Repo._bookPace = rp, md, bp
+    package.loaded["docsettings"].hasSidecarFile = hs
+    Repo.invalidateStatsCache()
+    assert(ok, err)
+end
+
+test("the estimate: pages left at the book's own pace, in minutes", function()
+    -- 400 pages, a quarter in: 300 left, at 60 s a page
+    assert(Repo._timeLeft(0.25, 400, 100, 6000) == 300)
+    assert(Repo._timeLeft(1, 400, 100, 6000) == 0)
+    assert(Repo._timeLeft(0.5, 0, 100, 6000) == nil, "no page total")
+    assert(Repo._timeLeft(0.5, 400, 0, 0) == nil, "no pages timed")
+    assert(Repo._timeLeft(nil, 400, 100, 6000) == nil)
+end)
+
+test("%book_time_left and the Time left sort share the one estimate", function()
+    local src = io.open("lib/bookshelf_book_repository.lua"):read("*a")
+    local fn = src:match("function Repo.enrichStats%(book%)(.-)\nend\n")
+    assert(fn and fn:find("Repo._timeLeft(book.book_pct, pages_total, capped_pages, capped_time)", 1, true),
+        "two copies of the sum: the shelf order and the minutes shown can disagree")
+    local tl = src:match("function Repo.timeLeftMinutes%(fp%)(.-)\nend\n")
+    assert(tl and tl:find("Repo._timeLeft(", 1, true))
+end)
+
+test("timeLeftMinutes: a book being read answers what the statistics give for where it is", function()
+    withStats({ ["/tl/a.epub"] = { 0.25, "reading" } }, { ["/tl/a.epub"] = { 400, 100, 6000 } }, function()
+        assert(Repo.timeLeftMinutes("/tl/a.epub") == 300, tostring(Repo.timeLeftMinutes("/tl/a.epub")))
+    end)
+end)
+
+test("timeLeftMinutes: a book never opened has no estimate, and the statistics are not asked", function()
+    withStats({}, { ["/tl/new.epub"] = { 400, 100, 6000 } }, function(queried)
+        assert(Repo.timeLeftMinutes("/tl/new.epub") == nil)
+        assert(#queried == 0, "an unopened library would query the statistics once a book")
+    end)
+end)
+
+test("timeLeftMinutes: a finished book has no time left to sort by", function()
+    withStats({ ["/tl/done.epub"] = { 0.4, "complete" }, ["/tl/done2.epub"] = { 1, "finished" } },
+              { ["/tl/done.epub"] = { 400, 100, 6000 }, ["/tl/done2.epub"] = { 400, 100, 6000 } }, function(queried)
+        assert(Repo.timeLeftMinutes("/tl/done.epub") == nil, "marked finished at 40%: it would sort among the books being read")
+        assert(Repo.timeLeftMinutes("/tl/done2.epub") == nil)
+        assert(#queried == 0)
+    end)
+end)
+
+test("timeLeftMinutes: a book on hold keeps its estimate", function()
+    withStats({ ["/tl/hold.epub"] = { 0.5, "abandoned" } }, { ["/tl/hold.epub"] = { 100, 10, 600 } }, function()
+        assert(Repo.timeLeftMinutes("/tl/hold.epub") == 50)
+    end)
+end)
+
+test("timeLeftMinutes: opened but no statistics for it is no estimate, not an error", function()
+    withStats({ ["/tl/nostat.epub"] = { 0.5, "reading" }, ["/tl/nopct.epub"] = { nil, "reading" } }, {}, function()
+        assert(Repo.timeLeftMinutes("/tl/nostat.epub") == nil)
+        assert(Repo.timeLeftMinutes("/tl/nopct.epub") == nil)
+        assert(Repo.timeLeftMinutes(nil) == nil)
+    end)
+end)
+
+test("timeLeftMinutes: the statistics are asked once a book until reading moves them", function()
+    -- Records are rebuilt for every shelf and every sort; the answer is the book's.
+    withStats({ ["/tl/once.epub"] = { 0.5, "reading" }, ["/tl/none.epub"] = { 0.5, "reading" } },
+              { ["/tl/once.epub"] = { 100, 10, 600 } }, function(queried)
+        Repo.timeLeftMinutes("/tl/once.epub"); Repo.timeLeftMinutes("/tl/once.epub")
+        Repo.timeLeftMinutes("/tl/none.epub"); Repo.timeLeftMinutes("/tl/none.epub")
+        assert(#queried == 2, "asked " .. #queried .. " times for two books")
+        Repo.invalidateStatsCache()
+        assert(Repo.timeLeftMinutes("/tl/once.epub") == 50)
+        assert(#queried == 3, "the minutes from before the reading session are kept")
+    end)
+end)
+
+test("timeLeftMinutes: a book marked finished since loses its estimate", function()
+    local progress = { ["/tl/mark.epub"] = { 0.5, "reading" } }
+    withStats(progress, { ["/tl/mark.epub"] = { 100, 10, 600 } }, function()
+        assert(Repo.timeLeftMinutes("/tl/mark.epub") == 50)
+        progress["/tl/mark.epub"] = { 0.5, "complete" }
+        Repo.invalidateProgressCache("/tl/mark.epub")
+        assert(Repo.timeLeftMinutes("/tl/mark.epub") == nil, "still sorted among the books being read")
+    end)
+end)
+
+test("the Time left sort asks the repository", function()
+    -- The copy loaded last is the one the sort engine asks.
+    local R = dofile("lib/bookshelf_book_repository.lua")
+    withStats({ ["/tl/s1.epub"] = { 0.5, "reading" }, ["/tl/s2.epub"] = { 0.5, "reading" } },
+              { ["/tl/s1.epub"] = { 900, 10, 600 }, ["/tl/s2.epub"] = { 30, 10, 600 } }, function()
+        local SE = require("lib/bookshelf_sort_engine")
+        SE.clearTimeLeftMemo()
+        local recs = { { filepath = "/tl/s1.epub", title = "A" }, { filepath = "/tl/new.epub", title = "B" },
+                       { filepath = "/tl/s2.epub", title = "C" } }
+        SE.sort(recs, { { key = "time_left", reverse = false } })
+        assert(recs[1].filepath == "/tl/s2.epub" and recs[2].filepath == "/tl/s1.epub"
+            and recs[3].filepath == "/tl/new.epub", recs[1].filepath .. " " .. recs[2].filepath)
+    end, R)
+end)
+
+test("the statistics are read on one connection for a whole sort, and let go after", function()
+    local src = io.open("lib/bookshelf_book_repository.lua"):read("*a")
+    local fn = src:match("function Repo._bookPace%(md5%)(.-)\nend\n")
+    assert(fn, "_bookPace moved")
+    -- Measured on a PW5: 17 ms a book opening and preparing each time, 0.6 ms
+    -- on a connection already open.
+    assert(fn:find("Repo._pace_db", 1, true), "a connection opened and prepared for every book")
+    assert(fn:find("ORDER BY last_open DESC LIMIT 1", 1, true), "the row KOReader opened last")
+    assert(src:find("function Repo._closePaceDb()", 1, true))
+end)
+
+test("closing a book drops the shelves sorted by time left, and the remembered answers", function()
+    local src = io.open("lib/bookshelf_book_repository.lua"):read("*a")
+    assert(src:find('"s:time_left:"', 1, true), "the cached, sorted list keeps the old order after reading")
+    local keys = src:match("local READ_STATE_SORT_KEYS = (%b{})")
+    assert(keys and keys:find("time_left = true", 1, true), "Home and folder shelves keep the old order")
+    local SE = require("lib/bookshelf_sort_engine")
+    local n = 0
+    SE.setTimeLeftResolver(function() n = n + 1; return 5 end)
+    local rec = { filepath = "/tl/memo.epub", title = "A" }
+    SE.timeLeftOf(rec); SE.timeLeftOf(rec)
+    assert(n == 1)
+    Repo.invalidateStatsCache()
+    SE.timeLeftOf(rec)
+    assert(n == 2, "the minutes from before the reading session are still remembered")
 end)
 
 -- ============================================================================

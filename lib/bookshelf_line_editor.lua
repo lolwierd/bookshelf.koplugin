@@ -45,7 +45,6 @@
 
 local InputDialog = require("ui/widget/inputdialog")
 local UIManager   = require("ui/uimanager")
-local Focus       = require("lib/bookshelf_focus")
 local Screen      = require("device").screen
 local _           = require("lib/bookshelf_i18n").gettext
 
@@ -98,26 +97,36 @@ local function barStyleLabel(id)
 end
 
 local ALIGN_CYCLE  = { "left", "center", "right" }
+-- Justification is offered only where the renderer understands it: the hero
+-- description's TextBoxWidget can set KOReader's `justified` flag, while list
+-- rows and cover labels draw with their own alignment containers. Keeping the
+-- extra state behind spec.justify means those surfaces do not offer a control
+-- that would save a value their renderer ignores.
+local ALIGN_CYCLE_JUSTIFY = { "left", "center", "right", "justify" }
 -- Nerd Font / Symbols MDI glyphs for alignment. Same family as the
 -- battery / wifi / nightmode icons so the row reads coherently.
---   U+E961 format-align-left   → \xEE\xA5\xA1
---   U+E95F format-align-center → \xEE\xA5\x9F
---   U+E962 format-align-right  → \xEE\xA5\xA2
+--   U+E961 format-align-left    → \xEE\xA5\xA1
+--   U+E95F format-align-center  → \xEE\xA5\x9F
+--   U+E962 format-align-right   → \xEE\xA5\xA2
+--   U+E960 format-align-justify → \xEE\xA5\xA0
 local ALIGN_LABELS = {
-    left   = "\xEE\xA5\xA1",
-    center = "\xEE\xA5\x9F",
-    right  = "\xEE\xA5\xA2",
+    left    = "\xEE\xA5\xA1",
+    center  = "\xEE\xA5\x9F",
+    right   = "\xEE\xA5\xA2",
+    justify = "\xEE\xA5\xA0",
 }
 
--- showSizeNudge — bookends-style ±1 / ±5 nudge dialog for the font_size
--- field. Calls on_change(value) on each tap, on_close() when dismissed.
--- Pattern matches bookends's showNudgeDialog (main.lua:1909): a disabled
--- text_func button shows the live value, and dialog:reinit() rebuilds
--- the row so the value updates after every nudge — ButtonDialog has no
--- public setTitle, so the title stays static.
+-- showSizeNudge(current, default, on_change, on_close, opts) -- a size, as
+-- the slim slider page low on the screen that every other size setting opens
+-- (Settings:_nudgePage, STYLE.md): tap or drag the track, - and + step by
+-- step_small, the big steps either side, Cancel | Default | Done. It was a
+-- stock ButtonDialog of +/- buttons, the old style the maintainer still met
+-- here (the line editor's Size, the tags' font size, the bar height).
+-- on_change(value) on each change, so the caller previews it; on_close() on
+-- every way out, after the page has gone. Cancel, the X and Back put back the
+-- value it opened with (through on_change); Done or a tap outside keeps it.
+--   opts (optional): { min, max, step_small, step_big, unit, title }
 local function showSizeNudge(current, default, on_change, on_close, opts)
-    -- opts (optional): { min, max, step_small, step_big, unit, title }
-    -- Defaults match the original font-size nudge call site.
     opts = opts or {}
     local min        = opts.min or 8
     local max        = opts.max or 48
@@ -125,56 +134,45 @@ local function showSizeNudge(current, default, on_change, on_close, opts)
     local step_big   = opts.step_big or 5
     local unit       = opts.unit or " px"
     local title      = opts.title or _("Font size")
-    local ButtonDialog = require("ui/widget/buttondialog")
-    local d
-    -- After reinit, dirty-mark the dialog so the e-ink panel refreshes
-    -- its rect on the next paint cycle. Without this, on_change's
-    -- region-scoped setDirty (which targets the hero strip only) leaves
-    -- the dialog's rect untouched and the displayed value stays frozen.
-    local function refresh_dialog()
-        if d then
-            Focus.reinitLocked(d)
-            UIManager:setDirty(d, "ui")
-        end
-    end
-    local function nudge(delta)
-        current = math.max(min, math.min(max, current + delta))
+    local original   = current
+    local dialog, closed
+    local function set(v)
+        v = math.max(min, math.min(max, v))
+        if v == current then return end
+        current = v
         on_change(current)
-        refresh_dialog()
+        if dialog and not closed then dialog:refresh() end
     end
-    d = ButtonDialog:new{
-        -- dismissable=false + movable.ges_events wipe below: matches
-        -- the lockdown applied to every nudge dialog in
-        -- bookshelf_settings.lua (see _showScaleNudge for
-        -- the rationale). Same reasoning: rapid taps near +/- shouldn't
-        -- fall through to the modal background and dismiss mid-edit,
-        -- and a long-press on a button shouldn't toggle the dialog to
-        -- 70% alpha via MovableContainer.
-        dismissable = false,
-        title = title,
-        buttons = {
-            {
-                { text = "-" .. tostring(step_big),   callback = function() nudge(-step_big)   end },
-                { text = "-" .. tostring(step_small), callback = function() nudge(-step_small) end },
-                { text_func = function() return tostring(current) .. unit end,
-                  enabled = false },
-                { text = "+" .. tostring(step_small), callback = function() nudge(step_small)  end },
-                { text = "+" .. tostring(step_big),   callback = function() nudge(step_big)    end },
-            },
-            {
-                { text = _("Default"), callback = function()
-                    current = default
-                    on_change(current)
-                    refresh_dialog()
-                end },
-                { text = _("Close"), is_enter_default = true,
-                  callback = function() UIManager:close(d); on_close() end },
-            },
+    local function show(v) return tostring(v) .. unit end
+    local function finish(revert, close)
+        if closed then return end
+        if revert then set(original) end
+        closed = true
+        if close then UIManager:close(dialog) end
+        on_close()
+    end
+    dialog = require("lib/bookshelf_page_dialog").show{
+        title = function() return title .. ": " .. show(current) end,
+        page = function()
+            return { blocks = {
+                { type = "slider", value = current, min = min, max = max,
+                  step = step_small, big = step_big, default = default,
+                  format = show, on_change = set, no_value = true },
+            } }
+        end,
+        -- Low on the screen, so the line it sizes stays in sight above it.
+        at_bottom = true,
+        on_tap_outside = function() finish(false, true) end,
+        footer = {
+            { text = _("Cancel"), callback = function() finish(true, true) end },
+            { text = _("Default"), enabled_func = function() return current ~= default end,
+              callback = function() set(default) end },
+            { text = _("Done"), primary = true, callback = function() finish(false, true) end },
         },
+        -- The X and Back: the page has closed itself already.
+        on_close = function() finish(true, false) end,
     }
-    if d.movable then d.movable.ges_events = {} end
-    require("lib/bookshelf_gesture_zones").passSwipesOn(d)
-    UIManager:show(d)
+    return dialog
 end
 
 -- showFontPicker -- bookshelf's own picker (lib/bookshelf_font_picker, ported
@@ -320,6 +318,9 @@ end
 --                 (each default true). A surface that draws the line in a face
 --                 and size it does not own -- the cover label -- turns them
 --                 off rather than offering controls it would ignore.
+--   justify       add "justify" as a fourth state to the alignment cycle
+--                 (default false). Only surfaces whose renderer can honour it
+--                 pass this -- currently the hero description.
 --   token_filter  function(catalogue_entry) -> false to leave a token out of
 --                 the Tokens… picker. Optional; nil offers the whole catalogue.
 --   bar           show the %bar controls row (default false). Progress-shaped
@@ -451,6 +452,7 @@ function LineEditor.edit(spec)
             }
         end
         if spec.alignment ~= false then
+            local align_cycle = spec.justify and ALIGN_CYCLE_JUSTIFY or ALIGN_CYCLE
             style_row[#style_row + 1] = {
                 text_func = function() return ALIGN_LABELS[draft.alignment or "left"] or ALIGN_LABELS.left end,
                 -- Dead while the line carries %spacer or %bar, and saying so.
@@ -472,7 +474,7 @@ function LineEditor.edit(spec)
                 font_size = 22,
                 callback  = function()
                     if dialog then dialog:onCloseKeyboard() end
-                    draft.alignment = cycleNext(ALIGN_CYCLE, draft.alignment or "left")
+                    draft.alignment = cycleNext(align_cycle, draft.alignment or "left")
                     applyLivePreview()
                     if dialog then dialog:reinit() end
                 end,
@@ -611,7 +613,8 @@ LineEditor.hideParentMenu = hideParentMenu
 LineEditor.guardStrayTaps = guardStrayTaps
 LineEditor.cycleNext      = cycleNext
 LineEditor.barStyleLabel  = barStyleLabel
-LineEditor.ALIGN_LABELS   = ALIGN_LABELS
-LineEditor.ALIGN_CYCLE    = ALIGN_CYCLE
+LineEditor.ALIGN_LABELS        = ALIGN_LABELS
+LineEditor.ALIGN_CYCLE         = ALIGN_CYCLE
+LineEditor.ALIGN_CYCLE_JUSTIFY = ALIGN_CYCLE_JUSTIFY
 
 return LineEditor

@@ -203,7 +203,8 @@ local env2 = setmetatable({
         if name == "lib/bookshelf_tab_model" then
             return { getById = function() return { source = { kind = source_kind } } end }
         elseif name == "lib/bookshelf_sources" then
-            return { isPaged = function(k) return k == "komga" end }
+            return { isPaged = function(k) return k == "komga" or k == "orbit" end,
+                     spinesOk = function(k) return k ~= "komga" end }
         elseif name == "lib/bookshelf_book_repository" then
             return repo_stub
         end
@@ -260,10 +261,22 @@ t.test("a catalogue is left alone", function()
     eq(#fetches, 0, "an OPDS or fetch-mode source must not be fetched for the note")
 end)
 
+t.test("a fetch-mode source that opted in to Spines gets the note (588)", function()
+    fetches = {}
+    source_kind = "orbit"
+    ensure(spineShelf())
+    source_kind = "all"
+    eq(#fetches, 1, "its spine shelf sized its top panel on a guess")
+end)
+
 t.test("_rebuild asks before sizing, for a collapsed list or spine shelf", function()
+    -- _rebuildPrepare is the first thing _rebuild runs; read as one body, the
+    -- order of the two is the order things happen in.
+    local prep = src:match("\nfunction BookshelfWidget:_rebuildPrepare%(%)\n(.-)\nend\n")
     local body = src:match("\nfunction BookshelfWidget:_rebuild%(%)\n(.-)\nend\n")
-    assert(body, "no _rebuild")
-    body = body:gsub("%-%-[^\n]*", "")
+    assert(prep and body, "no _rebuild")
+    assert(body:match("^    if self%._closed then return end\n    local switching = self:_rebuildPrepare%(%)\n"), "_rebuild does not prepare first")
+    body = (prep .. "\n" .. body):gsub("%-%-[^\n]*", "")
     local at = body:find("self:_ensureGridLabels()", 1, true)
     assert(at, "_rebuild never asks for the cover grid's label note")
     local gate = body:sub(1, at - 1):match("if ([^\n]-) then%s*$")

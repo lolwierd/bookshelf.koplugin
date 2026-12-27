@@ -178,6 +178,9 @@ end
 -- change between calls unless the user opens the line editor and saves
 -- a region. Returns the SHARED cached table; callers must not mutate.
 local _read_cache
+-- The line editor's draft while it previews on a surface that rebuilds from
+-- read() (see preview below): { key = region, entry = draft } or nil.
+local _preview
 function Regions.read()
     if _read_cache then return _read_cache end
     local raw = readRaw()
@@ -185,6 +188,7 @@ function Regions.read()
     for _i, key in ipairs(Regions.ORDER) do
         out[key] = resolveOne(key, raw[key])
     end
+    if _preview then out[_preview.key] = resolveOne(_preview.key, _preview.entry) end
     _read_cache = out
     return out
 end
@@ -192,6 +196,19 @@ end
 -- Drop the cache. Called from write() so the next read() reflects the
 -- new state; exposed for tests / one-off cache invalidation.
 function Regions.invalidateCache()
+    _read_cache = nil
+end
+
+-- preview(key, entry) -- read() answers with entry for that region until
+-- preview(nil); nothing is written. For the line editor's live preview where
+-- the line is not swapped in place but rebuilt with the shelf: the status
+-- line on the expanded shelf's strip and over the micro modules, whose height
+-- is part of the layout, so a bigger font has to move what is under it.
+-- write() and restore() end it, so a saved or restored region never keeps
+-- answering with a stale draft.
+function Regions.preview(key, entry)
+    if key ~= nil and not isRegionKey(key) then return end
+    _preview = key ~= nil and { key = key, entry = entry } or nil
     _read_cache = nil
 end
 
@@ -206,6 +223,7 @@ end
 -- to defaults (the entry is removed from storage entirely).
 function Regions.write(key, entry)
     if not isRegionKey(key) then return end
+    if _preview and _preview.key == key then _preview = nil end
     local stored = readRaw()
     stored[key] = entry
     require("lib/bookshelf_settings_store").save(Regions.SETTINGS_KEY, stored)   -- flushes
@@ -301,6 +319,23 @@ end
 -- snapshot; nil clears the entry. Used by the line editor's Cancel path.
 function Regions.restore(key, snap)
     Regions.write(key, snap)
+end
+
+-- Which books show the reader's own stars in the Rating row (issue 484), the
+-- row's `show` field. In menu order; "all" is the default and stores nothing.
+--   all             every book, rated or not (five empty stars to tap)
+--   rated_finished  books with a rating, and finished books waiting for one
+--   rated           books with a rating only (rate from the book menu)
+Regions.RATING_SHOW = { "all", "rated_finished", "rated" }
+
+-- ratingShown(mode, book) -> does this book show the reader's own stars?
+function Regions.ratingShown(mode, book)
+    if mode ~= "rated_finished" and mode ~= "rated" then return true end
+    if type(book) ~= "table" then return false end
+    if (tonumber(book.rating) or 0) > 0 then return true end
+    if mode == "rated" then return false end
+    -- The repository names it "finished"; KOReader's own word is "complete".
+    return book.status == "finished" or book.status == "complete"
 end
 
 return Regions

@@ -32,9 +32,23 @@ package.loaded["lib/bookshelf_pubdate"] = dofile("lib/bookshelf_pubdate.lua")
 local Published = dofile("lib/bookshelf_published.lua")
 package.loaded["lib/bookshelf_published"] = Published
 
+-- The settings store: the date reader's version, current unless a test says
+-- otherwise (a stored "no date" from an older reader is read again).
+local store = {}
+package.loaded["lib/bookshelf_settings_store"] = {
+    read = function(k) return store[k] end,
+    save = function(k, v) store[k] = v end,
+}
+package.loaded["lib/bookshelf_book_facts_db"].publishedMap = function()
+    local m = {}
+    for fp, e in pairs(rows) do if e.pd ~= nil then m[fp] = { pd = e.pd, pdm = e.pdm } end end
+    return m
+end
+
 local spawned
 local function reset()
     rows, scheduled, spawned, flushes, mtimes = {}, {}, {}, 0, {}
+    store = { pubdate_reader_version = Published.READER_VERSION }
     Published._reset()
     Published._spawn = function(batch, done) spawned[#spawned + 1] = { batch = batch, done = done } end
 end
@@ -64,6 +78,25 @@ t.test("a stored date shows its year; a stored empty shows nothing and is not re
     eq(Published.forRecord({ filepath = "/b/b.epub" }), "")
     tick()
     eq(#spawned, 0)
+end)
+
+-- A stored "no date" is the old reader's answer: when the reader learns a new
+-- form (dcterms:date), those books are read again, once; a found date, and a
+-- date the reader typed in, are kept.
+t.test("a newer date reader reads the books an older one found no date in, once", function()
+    reset()
+    store.pubdate_reader_version = nil
+    rows["/b/none.epub"] = { pd = "", pdm = 5 }
+    rows["/b/found.epub"] = { pd = "1923", pdm = 5 }
+    rows["/b/user.epub"] = { pd = "1850", pdm = Published.USER_MTIME }
+    eq(Published.forRecord({ filepath = "/b/found.epub" }), "1923")
+    eq(select(2, Published.info({ filepath = "/b/none.epub" })), "pending")
+    eq(Published.forRecord({ filepath = "/b/user.epub" }), "1850")
+    eq(store.pubdate_reader_version, Published.READER_VERSION)
+    tick()
+    eq(#spawned, 1)
+    eq(#spawned[1].batch, 1)
+    eq(spawned[1].batch[1], "/b/none.epub")
 end)
 
 t.test("an unread book shows nothing, is queued once, and fills in the background", function()
@@ -111,6 +144,22 @@ t.test("a long queue goes in batches, one child at a time", function()
     eq(#spawned, 1); eq(#spawned[1].batch, 40)
     spawned[1].done({})
     eq(#spawned, 2); eq(#spawned[2].batch, 5)
+end)
+
+t.test("busy while books wait or a batch is read; the last batch's news says it is done", function()
+    reset()
+    eq(Published.busy(), false)
+    local busy_at = {}
+    Published.on_filled = function() busy_at[#busy_at + 1] = Published.busy() end
+    for i = 1, 45 do Published.forRecord({ filepath = "/b/" .. i .. ".epub" }) end
+    eq(Published.busy(), true, "books queued, not busy")
+    tick()
+    eq(Published.busy(), true, "a batch being read, not busy")
+    spawned[1].done({ ["/b/1.epub"] = { date = "1901", mtime = 1 } })
+    eq(busy_at[1], true, "five books still to read, told it was done")
+    spawned[2].done({ ["/b/41.epub"] = { date = "1902", mtime = 1 } })
+    eq(busy_at[2], false, "the last batch, told more were coming")
+    eq(Published.busy(), false)
 end)
 
 t.test("a fork that fails stops asking for the session", function()
@@ -213,7 +262,7 @@ t.test("Hardcover: the book's first year is fetched and applied with the metadat
 end)
 
 t.test("wiring: the Publish date button opens a date picker that sets the reader's date", function()
-    local w = io.open("lib/bookshelf_widget.lua"):read("*a")
+    local w = dofile("tests/_widget_source.lua")
     local cb = w:match("local pubdate_btn = { callback = function%(%)(.-)\n    end }")
     assert(cb, "the date button's callback moved")
     assert(cb:find('require("ui/widget/datetimewidget")', 1, true), "not a date picker")
@@ -228,7 +277,7 @@ t.test("wiring: the Publish date button opens a date picker that sets the reader
 end)
 
 t.test("the book menu's date format: day, month, year as stored, any year", function()
-    local w = io.open("lib/bookshelf_widget.lua"):read("*a")
+    local w = dofile("tests/_widget_source.lua")
     local body = w:match("\nfunction BookshelfWidget%._fmtPubDate%(date%)\n(.-)\nend\n")
     assert(body, "_fmtPubDate moved")
     local fmt = assert((loadstring or load)("return function(date)\n" .. body .. "\nend"))()
@@ -239,14 +288,14 @@ t.test("the book menu's date format: day, month, year as stored, any year", func
 end)
 
 t.test("wiring: a long-press on your stars clears the rating, after asking", function()
-    local w = io.open("lib/bookshelf_widget.lua"):read("*a")
+    local w = dofile("tests/_widget_source.lua")
     assert(w:find('star.ges_events.Hold = { GestureRange:new{ ges = "hold"', 1, true), "stars take no hold")
     assert(w:find('text = _("Clear your rating?")', 1, true), "no confirmation")
     assert(w:find("ok_callback = function() setRating(nil) end", 1, true), "the confirmation does not clear it")
 end)
 
 t.test("wiring: a date being read shows when it lands, not on reopening", function()
-    local w = io.open("lib/bookshelf_widget.lua"):read("*a")
+    local w = dofile("tests/_widget_source.lua")
     assert(w:find('if pub_src == "pending" and modal and not modal._pub_watch then', 1, true), "no watch")
     assert(w:find("if not UIManager:isWidgetShown(modal) then", 1, true), "the watch outlives the menu")
 end)
@@ -288,7 +337,7 @@ t.test("info: none in the file, or not read yet", function()
 end)
 
 t.test("wiring: the Edit tab shows the date and its source, with Edit beside it", function()
-    local w = io.open("lib/bookshelf_widget.lua"):read("*a")
+    local w = dofile("tests/_widget_source.lua")
     assert(w:find('heading(_("Publish date"))', 1, true), "no Publish date section")
     assert(not w:find('T(_("Published %1"), pub_year)', 1, true), "the header still shows the year")
     assert(not w:find('{ id = "pubdate"', 1, true), "the card is still there beside the section")
@@ -299,8 +348,9 @@ t.test("wiring: the token, the OPDS feed, the download, Refresh metadata, the sh
     assert(tokens:find('token = "%published"', 1, true))
     assert(tokens:find("Tokens.expanders.published", 1, true))
     assert(io.open("lib/bookshelf_opds_feed.lua"):read("*a"):find("rec.published = year", 1, true))
-    local w = io.open("lib/bookshelf_widget.lua"):read("*a")
-    assert(w:find("Published.remember(path, book.published", 1, true))
+    local w = dofile("tests/_widget_source.lua")
+    assert(io.open("lib/bookshelf_widget_opds.lua"):read("*a")
+        :find("Published.remember(path, book.published", 1, true))
     assert(w:find('require("lib/bookshelf_published").on_filled', 1, true))
     assert(io.open("lib/bookshelf_book_repository.lua"):read("*a")
         :find('require("lib/bookshelf_published").forget(fp)', 1, true))

@@ -91,33 +91,84 @@ t.test("both plan callers hand it one, from the WHOLE list", function()
     -- list each caller names -- and what has to stay true is which list that
     -- is: the render reaches past the PAGE it draws to the chip's whole list.
     local w = io.open("lib/bookshelf_widget.lua"):read("*a")
-    local n = select(2, w:gsub("face_recent_set = self:_spineFaceRecent", ""))
+    -- The one other asker is the warm-up of the covers ahead, which decides
+    -- face-outs as the plan does (SpineShelf.faceOutPaths): from the whole
+    -- list as well.
+    local warm = w:match("\nfunction BookshelfWidget:_spineFaceOutJobs%(direction%)\n(.-)\nend\n")
+    assert(warm and warm:find("local items = self:_spineCachedFetch(400)", 1, true)
+        and warm:find("face_recent_set = self:_spineFaceRecent(items)", 1, true),
+        "the warm-up's recent set is not from the shelf's whole list")
+    local n = select(2, w:gsub("face_recent_set = self:_spineFaceRecent", "")) - 1
     eq(n, 1, "the face-out set is computed somewhere other than _spinePlanBase: " .. n)
     local base = w:match("\nfunction BookshelfWidget:_spinePlanBase%(content_w, shelf_h, all_items%)\n(.-)\nend\n")
     assert(base and base:find("face_recent_set = self:_spineFaceRecent(all_items)", 1, true),
         "_spinePlanBase no longer builds the set from the list it is handed")
     -- the render pass is handed a PAGE; it must reach past it for this
-    local render = w:match("\nfunction BookshelfWidget:_buildSpineRows%(.-%)\n(.-)\nend\n")
+    local render = w:match("\nfunction BookshelfWidget:_spinePagePlan%(.-%)\n(.-)\nend\n")
     local call = render and render:match("self:_spinePlanBase%(.-%)\n")
     assert(call and call:find("_draft_items_cache", 1, true),
         "the render pass is computing the set from the page it renders")
     -- and pagination plans the whole list, so it hands that over
-    local pages = w:match("\nfunction BookshelfWidget:_spinePageFirsts%(build, dims%)\n(.-)\nend\n")
+    -- (_spineFirstsOf: the plan _spinePageFirsts makes, and a what-if list's.)
+    local pages = w:match("\nfunction BookshelfWidget:_spineFirstsOf%(items, dims, c%)\n(.-)\nend\n")
     assert(pages and pages:find("self:_spinePlanBase(d.content_w, d.shelf_h, items)", 1, true),
         "pagination no longer hands the whole list it plans")
 end)
 
-t.test("the memo cannot outlive the list it describes", function()
+-- _spineFaceRecent run for real, with the planner stubbed to count how often
+-- the whole shelf is flattened and sorted.
+local function faceRecentHarness()
     local w = io.open("lib/bookshelf_widget.lua"):read("*a")
     local fn = w:match("\nfunction BookshelfWidget:_spineFaceRecent%(all_items%)\n(.-)\nend\n")
     assert(fn, "_spineFaceRecent moved or was renamed")
-    assert(fn:find("c.face_recent_for == all_items", 1, true),
-        "the memo must be tied to the very list it was computed from")
-    assert(fn:find("c.face_recent_n == n", 1, true),
-        "...and to N, or changing the reason's count would not take effect")
-    assert(fn:find("self._spine_fetch_cache", 1, true),
-        "it belongs on the fetch cache, which a chip switch and a chip edit "
-        .. "both replace")
+    local calls = 0
+    local SpineShelf = {
+        faceOutSpec = function(v) return v end,
+        recentSetForItems = function(items, n)
+            calls = calls + 1
+            return { n = n, of = items }
+        end,
+    }
+    local env = setmetatable({
+        require = function(name)
+            assert(name == "lib/bookshelf_spine_shelf", name)
+            return SpineShelf
+        end,
+    }, { __index = _G })
+    local f = assert(load("local self, all_items = ...\n" .. fn, "_spineFaceRecent", "t", env))
+    local self = { _spine_fetch_cache = {}, _spineFaceOut = function(s) return s._spec end,
+                   _spec = { recent = 5 } }
+    return function(list) return f(self, list) end, self, function() return calls end
+end
+
+t.test("each list is worked out once, however the calls alternate", function()
+    -- A turn and the page built ahead of it hand over different tables
+    -- holding the same books; a single-slot memo swapped between them and
+    -- sorted the whole shelf again once or twice a turn (rig, PW5 settings).
+    local ask, _self, calls = faceRecentHarness()
+    local a, b = { 1 }, { 1 }
+    local sa = ask(a)
+    local sb = ask(b)
+    eq(ask(a), sa); eq(ask(b), sb); eq(ask(a), sa)
+    eq(calls(), 2, "worked out again for a list it had answered")
+    eq(sa.of, a); eq(sb.of, b)
+end)
+
+t.test("the memo cannot outlive the list, the count or the fetch cache", function()
+    local ask, self, calls = faceRecentHarness()
+    local a = { 1 }
+    ask(a)
+    self._spec = { recent = 3 }
+    eq(ask(a).n, 3, "changing the reason's count did not take effect")
+    eq(calls(), 2)
+    self._spine_fetch_cache = {}          -- a chip switch, edit or TTL
+    ask(a)
+    eq(calls(), 3, "a new fetch cache must start empty")
+    self._spine_fetch_cache = nil         -- no cache: nothing kept
+    ask(a); ask(a)
+    eq(calls(), 5)
+    self._spec = {}                       -- no recent reason: no set
+    eq(ask(a), nil)
 end)
 
 t.done()

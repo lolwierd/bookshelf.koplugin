@@ -11,6 +11,11 @@
 --                                 laid out afresh on every refresh()
 --     footer = { { text, callback, enabled_func, primary } ... } (optional)
 --     on_close = function()       the X, a tap outside, Back (after closing)
+--     on_back = function()        a page inside a menu (STYLE.md, Pages): a back
+--                                 chevron and "Back" at the left of the title,
+--                                 and the Back key goes back too; closes the
+--                                 dialog, then on_back (which opens the
+--                                 page it came from). The X still leaves.
 --     on_tap_outside = function() a tap outside goes here instead of on_close,
 --                                 and it closes the dialog (a slider: Done)
 --     dismissable = false         a tap outside does nothing (a nudge: rapid
@@ -40,6 +45,7 @@ local PageDialog = InputContainer:extend{
     page     = nil,
     footer   = nil,
     on_close = nil,
+    on_back  = nil,
     dismissable = true,
     anchor   = nil,
     at_bottom = nil,
@@ -68,7 +74,9 @@ function PageDialog:init()
         self.frame }
     -- The footer runs to the frame's edge: its border is drawn again over it.
     local frame = self.frame
+    local page_dialog = self
     function frame:paintTo(bb, x, y)
+        page_dialog._unpainted = nil
         FrameContainer.paintTo(self, bb, x, y)
         local sz = self:getSize()
         bb:paintBorder(x, y, sz.w, sz.h, self.bordersize, Blitbuffer.COLOR_BLACK, self.radius)
@@ -135,9 +143,12 @@ function PageDialog:_build()
         width = self.width, title = self:_titleText(),
         with_bottom_line = true, bottom_v_padding = 0,
         close_callback = function() self:_dismiss() end,
+        left_icon = self.on_back and "chevron.left" or nil,
+        left_icon_tap_callback = self.on_back and function() self:_back() end or nil,
         show_parent = self,
     }
     require("lib/bookshelf_popup_kit").centreTitle(title_bar)
+    if self.on_back then require("lib/bookshelf_popup_kit").backLabel(title_bar) end
     local footer, footer_btns
     if self.footer and #self.footer > 0 then
         footer, footer_btns = self:_footerRow(self.width)
@@ -168,6 +179,15 @@ function PageDialog:_anchorRect()
     return a
 end
 
+-- catchUp(): paint a page laid out again since it was last painted. A button
+-- learns where it is when it is painted, and taps made while a shelf is
+-- drawn arrive together, with no repaint between them: the first laid the
+-- page out again and the others met buttons that were nowhere, and were lost.
+-- Called before a gesture is looked at, here and by a menu that looks first.
+function PageDialog:catchUp()
+    if self._unpainted and UIManager:isWidgetShown(self) then UIManager:forceRePaint() end
+end
+
 -- refresh(): lay the page out again from its model and repaint it in place;
 -- what it no longer covers (a shorter page) is repainted from underneath.
 function PageDialog:refresh()
@@ -175,6 +195,7 @@ function PageDialog:refresh()
     local d = self.frame.dimen
     local prev = d and d.x and Geom:new{ x = d.x, y = d.y, w = d.w, h = d.h }
     self:_build()
+    self._unpainted = true
     local size = self.frame:getSize()
     -- Anchored: only when what it is anchored to moved (a module nudged
     -- along the shelf) is it somewhere else; the windows underneath were
@@ -207,7 +228,9 @@ function PageDialog:over(tail)
             local d = dialog.frame.dimen
             if not (d and d.x) then return nil end
             local size = dialog.frame:getSize()
-            return { x = d.x, y = d.y, w = size.w, h = size.h }
+            -- centre: this dialog is short and mid-screen; a taller page
+            -- of it is centred on the screen (LibraryModal.overY).
+            return { x = d.x, y = d.y, w = size.w, h = size.h, centre = true, }
         end,
         crumbs = table.concat(crumbs, " \xE2\x80\xBA "),
         on_exit = function() dialog:_dismiss() end,
@@ -227,8 +250,15 @@ function PageDialog:onTapClose(_arg, ges)
     return true
 end
 
+-- _back(): close, then the page it came from (on_back).
+function PageDialog:_back()
+    UIManager:close(self)
+    self.on_back()
+end
+
+-- The Back key: back a page when there is one, else as the X.
 function PageDialog:onClose()
-    self:_dismiss()
+    if self.on_back then self:_back() else self:_dismiss() end
     return true
 end
 
@@ -239,7 +269,8 @@ end
 
 function PageDialog:onCloseWidget()
     local d = self.frame.dimen
-    UIManager:setDirty(nil, function() return "ui", d end)
+    -- Ghostbusters (Anti-ghosting): a flash of just where it was.
+    require("lib/bookshelf_anti_ghost").dirty(nil, "ui", d, UIManager)
 end
 
 function PageDialog.show(o)
@@ -251,6 +282,7 @@ end
 -- KOReader's own gestures (the menu, brightness) keep working around it,
 -- as over the shelf (GestureZones.overlayEvent; maintainer, PW5).
 function PageDialog:handleEvent(event)
+    if event.handler == "onGesture" then self:catchUp() end
     -- Outside the frame KOReader's zones go first (the top menu, brightness:
     -- maintainer), then a tap no zone took closes it (onTapClose).
     -- A swipe from the top menu band opens KOReader's menu even over the

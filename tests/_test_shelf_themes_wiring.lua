@@ -9,15 +9,18 @@ local function read(p) return io.open(p):read("*a") end
 
 t.test("_rebuild names the shelf first and refreshes the whole screen when the look changes", function()
     local w = read("lib/bookshelf_widget.lua")
-    local body = w:match("\nfunction BookshelfWidget:_rebuild%(%)\n(.-)\nend\n")
-    assert(body, "_rebuild moved")
+    local body = w:match("\nfunction BookshelfWidget:_rebuildPrepare%(%)\n(.-)\nend\n")
+    assert(body, "_rebuildPrepare moved")
     local at = body:find("self:_syncShelfTheme()", 1, true)
     assert(at, "_rebuild does not name the shelf")
     assert(at < body:find("dropPlanCache", 1, true), "the shelf is named after the plan cache work began")
     local sync = w:match("\nfunction BookshelfWidget:_syncShelfTheme%(%)\n(.-)\nend\n")
     assert(sync and sync:find("TP.setShelf(self.chip)", 1, true), "_syncShelfTheme does not set the shelf")
-    -- The whole screen, without a flash (maintainer, PW5 trial): "ui".
-    assert(sync:find('UIManager:setDirty("all", "ui")', 1, true),
+    -- The whole screen, without a flash (maintainer, PW5 trial): "ui",
+    -- unless Anti-ghosting is Ghostbusters (a full flash then).
+    -- Through Anti-ghosting's one refresh (AntiGhost.dirty: the colour flash
+    -- on a colour panel).
+    assert(sync:find('if AntiGhost then AntiGhost.dirty("all", "ui", nil, UIManager) else UIManager:setDirty("all", "ui") end', 1, true),
         "a change of look is not a whole-screen refresh without a flash")
 end)
 

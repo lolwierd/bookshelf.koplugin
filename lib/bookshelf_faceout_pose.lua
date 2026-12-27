@@ -27,6 +27,10 @@ M.Z0        = 4.5      -- the camera distance, as a share of the height
 --   gap        how far past its own width the posed book may reach (the
 --              face-out gap either side); it is scaled down only past that
 --   pitch, yaw, lift, pull   override the defaults (degrees; shares of H)
+--   mirror     a book bound on the right (manga): the whole pose mirrored
+--              about the cover's centre, so the hand takes the left edge
+--              and the fore-edge shows on the left. x = 0 is still the
+--              spine; the painter reads the cover from its right edge.
 -- info: { k = the fit scale, lift = pixels, minx, maxx, miny, maxy }.
 function M.pose(W, H, T, opts)
     opts = opts or {}
@@ -69,12 +73,15 @@ function M.pose(W, H, T, opts)
     local lift = math.floor((opts.lift or M.LIFT) * H)
     local base_y = (opts.base_y or 0) - lift
     local mid = (minx + maxx) / 2
+    local sgn = opts.mirror and -1 or 1
     local function P(x, y, z)
         local a, b = raw(x, y, z)
-        return cx + k * (a - mid), base_y + k * (b - maxy)
+        return cx + sgn * k * (a - mid), base_y + k * (b - maxy)
     end
+    local x_lo, x_hi = cx + k * (minx - mid), cx + k * (maxx - mid)
+    if opts.mirror then x_lo, x_hi = 2 * cx - x_hi, 2 * cx - x_lo end
     return P, { k = k, lift = lift,
-                minx = cx + k * (minx - mid), maxx = cx + k * (maxx - mid),
+                minx = x_lo, maxx = x_hi,
                 miny = base_y + k * (miny - maxy), maxy = base_y }
 end
 
@@ -102,16 +109,20 @@ function M.inverse(p0, p1, p2, p3)
     end
 end
 
--- spansV(quad, fn): fn(x, y0, y1) for each screen column the quad covers,
--- y1 exclusive. Every face goes through this one rasteriser, so faces that
--- share an edge meet on it.
-function M.spansV(q, fn)
+-- spansV(quad, fn, clip): fn(x, y0, y1) for each screen column the quad
+-- covers, y1 exclusive. Every face goes through this one rasteriser, so
+-- faces that share an edge meet on it. clip { w, h }: only what lies on a
+-- screen that size. The cover is copied with raw pixel writes, so a lifted
+-- book reaching past the screen's edge would write outside the framebuffer.
+function M.spansV(q, fn, clip)
     local minx, maxx = math.huge, -math.huge
     for _i, p in ipairs(q) do
         if p[1] < minx then minx = p[1] end
         if p[1] > maxx then maxx = p[1] end
     end
-    for x = math.floor(minx), math.ceil(maxx) do
+    local xa, xb = math.floor(minx), math.ceil(maxx)
+    if clip then xa, xb = math.max(xa, 0), math.min(xb, clip.w - 1) end
+    for x = xa, xb do
         local lo, hi
         for k = 1, 4 do
             local a, b = q[k], q[k % 4 + 1]
@@ -130,6 +141,7 @@ function M.spansV(q, fn)
         end
         if lo then
             local y0, y1 = math.floor(lo), math.ceil(hi)
+            if clip then y0, y1 = math.max(y0, 0), math.min(y1, clip.h) end
             if y1 > y0 then fn(x, y0, y1) end
         end
     end

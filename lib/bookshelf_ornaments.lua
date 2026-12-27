@@ -6,7 +6,7 @@
 -- since v5.3; koreader/icons/bookshelf.ornaments is still read (see THE
 -- FOLDERS). Loose files and one level of pack folders; a pack may carry a
 -- theme/ (lib/bookshelf_theme_pack) and an ornaments.json. The first render
--- seeds template.svg (a potted plant, its comments the SVG conventions) and
+-- seeds Plant.svg (a potted plant, its comments the SVG conventions) and
 -- cactus.svg; a deleted seed stays deleted.
 --
 -- WHAT A PIECE IS (listAll -> entries). Measured from its file: aspect (SVG
@@ -40,7 +40,12 @@ M.NEW_SUBDIR    = "ornaments"
 -- The old one. KOReader does not create icons/ itself.
 M.PARENT        = "icons"
 M.SUBDIR        = "bookshelf.ornaments"
-M.TEMPLATE_NAME = "template.svg"
+-- The plant: "template.svg" until 6.5, a name that read oddly as the piece's
+-- name ("Arrange: template", maintainer). A fresh install gets Plant.svg; an
+-- older install keeps its template.svg, which the seed refresh still updates
+-- (SEED_FILES' legacy).
+M.TEMPLATE_NAME = "Plant.svg"
+M.TEMPLATE_LEGACY_NAME = "template.svg"
 -- The ornament collection's icon (U+F0F4): its settings row and the button
 -- in a piece's long-press menu that opens it (maintainer).
 M.COLLECTION_ICON = "\xEF\x83\xB4"
@@ -183,7 +188,7 @@ M.TEMPLATE_SVG = [==[<?xml version="1.0" encoding="UTF-8"?>
 M.CACTUS_NAME = "cactus.svg"
 M.CACTUS_SVG = [==[<?xml version="1.0" encoding="UTF-8"?>
 <!-- bookshelf:seed=4 -->
-<!-- A cactus, in the same pot as the plant. See template.svg for the rules. -->
+<!-- A cactus, in the same pot as the plant. See Plant.svg for the rules. -->
 <!-- bookshelf:overhang=0 -->
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 60 106">
   <path d="M14 74 H46 L42 97 A12 2.6 0 0 1 18 97 Z" fill="#a4512c" stroke="#4a2a17" stroke-width="1.2" stroke-linejoin="round"/>
@@ -214,7 +219,7 @@ function M.seedVersionOf(text)
 end
 
 M.SEED_FILES = {
-    { name = M.TEMPLATE_NAME, svg = M.TEMPLATE_SVG },
+    { name = M.TEMPLATE_NAME, svg = M.TEMPLATE_SVG, legacy = M.TEMPLATE_LEGACY_NAME },
     { name = M.CACTUS_NAME,   svg = M.CACTUS_SVG },
 }
 
@@ -311,6 +316,11 @@ end
 local function refreshSeeds(d, fs)
     for _i, seed in ipairs(M.SEED_FILES) do
         local path = d .. "/" .. seed.name
+        -- An older install's copy under the seed's old name: refreshed there.
+        if seed.legacy and fs.attributes(path, "mode") ~= "file"
+                and fs.attributes(d .. "/" .. seed.legacy, "mode") == "file" then
+            path = d .. "/" .. seed.legacy
+        end
         if fs.attributes(path, "mode") == "file" then
             local f = io.open(path, "rb")
             local head = f and f:read(8192) or nil   -- the template's doc comment is long
@@ -524,6 +534,9 @@ M._list_key   = nil
 -- shows up within this many seconds rather than on the very next paint.
 -- Zero disables the limit (the tests set it so).
 M.SCAN_TTL = 15
+-- How long a scan stands inside the shelf's window (allowRecent) while
+-- scanStamp() is unchanged; see listAll.
+M.WINDOW_TTL = 600
 M._clock   = os.time
 
 -- ── Packs, and switching ornaments off ──────────────────────────────────────
@@ -1093,10 +1106,23 @@ function M._resetIndex() _index, _index_dirty, _checked = nil, nil, {} end
 
 function M.listAll()
     local now = M._clock()
-    if M._recent_until and now <= M._recent_until
-            and M._all_cache and M._all_at and M.SCAN_TTL > 0
-            and (now - M._all_at) < M.SCAN_TTL then
-        return M._all_cache, M._all_packs
+    if M._recent_until and now <= M._recent_until and M._all_cache and M._all_at then
+        local age = now - M._all_at
+        if M.SCAN_TTL > 0 and age < M.SCAN_TTL then
+            return M._all_cache, M._all_packs
+        end
+        -- Older, inside the window: the last scan stands while no folder it
+        -- walked has a new mtime and no ornaments.json was rewritten (stats
+        -- only, see scanStamp). A shelf switch after a while away listed
+        -- every pack's folder again, 120-310 ms on a PW5 with a few themes;
+        -- an added, renamed or edited file moves a stamp. A DELETE does not
+        -- on the Kindle's fuse.fsp mount (see bookshelf_asset_folder), so a
+        -- deleted piece can stand for WINDOW_TTL: the browser, the Theme
+        -- library and installs call outside the window and always look.
+        if M.WINDOW_TTL > 0 and age < M.WINDOW_TTL and M._all_stamp
+                and M.scanStamp() == M._all_stamp then
+            return M._all_cache, M._all_packs
+        end
     end
     M._all_at = now
     local fs = lfs()
@@ -1152,6 +1178,7 @@ function M.listAll()
     end
     local key = table.concat(key_parts, "\4")
     M._watch = watch
+    M._all_stamp = M.scanStamp()
     if M._all_cache and M._all_key == key then return M._all_cache, M._all_packs end
     local names = {}
     for n in pairs(loose) do names[#names + 1] = n end
@@ -1322,9 +1349,24 @@ function M.stampChanged(prev, now)
     return false
 end
 
+-- scanStamp() -> each folder the last scan walked, its mtime and its
+-- ornaments.json's, as one string: what listAll's window reuse is checked
+-- against. Stats only.
+function M.scanStamp()
+    local fs = lfs()
+    if not (fs and M._watch) then return nil end
+    local parts = {}
+    for i, d in ipairs(M._watch) do
+        parts[i] = d .. "\3" .. tostring(fs.attributes(d, "modification"))
+            .. "\5" .. tostring(fs.attributes(d .. "/" .. M.JSON_NAME, "modification"))
+    end
+    return table.concat(parts, "\4")
+end
+
 -- invalidate(): forget the cached lists (the browser, after a change).
 function M.invalidate()
     M._all_cache, M._all_key, M._list_cache, M._list_key, M._list_at = nil, nil, nil, nil, nil
+    M._all_stamp = nil
 end
 
 -- looksLikeWrappedBitmap(head) -> bool

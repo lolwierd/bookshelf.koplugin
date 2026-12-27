@@ -13,6 +13,12 @@ local BD              = require("ui/bidi")
 local Blitbuffer      = require("ffi/blitbuffer")
 local BookshelfSettings = require("lib/bookshelf_settings_store")
 local ScaledCoverCache = require("lib/bookshelf_scaled_cover_cache")
+-- The cheaper scaler for each cover (MuPDF or the Lua loop): bookshelf_scale.
+local _scaleCover = require("lib/bookshelf_scale").cover
+-- Nearest neighbour (Blitbuffer:scale's bytes) on the C blitter.
+local _scaleNearest = require("lib/bookshelf_scale").nearest
+-- A pause point for work run in steps (bookshelf_slice): before a decode.
+local _sliceCheck = require("lib/bookshelf_slice").check
 local HeroTier         = require("lib/bookshelf_hero_tier")
 local BFont           = require("lib/bookshelf_fonts")
 local FrameContainer  = require("ui/widget/container/framecontainer")
@@ -30,6 +36,7 @@ local Device          = require("device")
 local Screen          = Device.screen
 local Space           = require("lib/bookshelf_space")
 local CoverProgress   = require("lib/bookshelf_cover_progress")
+local Marks = require("lib/bookshelf_cover_marks")
 -- Image contrast's boost for a cover drawn without the cover cache (the
 -- cache boosts in put()); once per buffer.
 local function _boostCover(bb)
@@ -169,12 +176,11 @@ local SHADOW_OFFSET   = Space.px(4)                 -- shadow offset in dp
 local CARD_RADIUS     = Space.px(4)                 -- rounded corner radius (shape: no DPI growth)
 local CARD_BORDER     = Screen:scaleBySize(1)       -- 1dp border on the card
 
--- How far an on-hold book's cover is faded toward the page background, as a
--- white-blend opacity for bb:lightenRect. Night mode inverts the framebuffer,
--- so the same white blend reads as a darken toward the black page there — a
--- mode-correct "shelved / paused" de-emphasis either way. Grid covers only
--- (gated on show_progress in _wrapCoverInCard, which the hero / stacks clear).
-local ON_HOLD_FADE = 0.6
+-- How see-through a faded book's cover is: the share of what is behind it
+-- that shows (see lib/bookshelf_see_through). It was a white wash, which is
+-- the same picture on a white page and a pale tint on anything else.
+local ON_HOLD_FADE = CoverProgress.FADE_STRENGTH
+local SeeThrough = require("lib/bookshelf_see_through")
 -- Selected-state border thickness: matches SHADOW_OFFSET so the border's
 -- outer perimeter sits exactly where the unselected-state drop shadow's
 -- outer edge sits. The selected→unselected transition is then just a
@@ -235,8 +241,24 @@ end
 -- Returns the BASE (100%-scale) status-glyph height. Call sites wrap this
 -- in _badgeSize() to apply the user's Cover badge size, and pin overhang to
 -- the base via _baseGlyphRenderedH so growth goes inward (issue #92).
-local function _glyphSize(card_w)
-    local px = math.max(Screen:scaleBySize(9), math.floor(card_w * 0.132))
+-- _markWidth(card_w, card_h, ref_h) -> the width a cover's marks are sized
+-- from: a standard 2:3 cover's, whatever this cover's own shape, so the
+-- marks are one size along a shelf (maintainer, PW5: a banner-wide cover's
+-- grew; then, shorter than its neighbours, they shrank). ref_h: the height a
+-- standard cover stands at here (a spine shelf's face-out passes it, its
+-- cover being fitted to its own shape). Without it the cover's slot is the
+-- standard shape (the covers grid, a list thumbnail): the wider of the
+-- cover's width and two thirds of its height. Every mark sized from a
+-- cover goes through it.
+local MARK_ASPECT = 2 / 3
+local function _markWidth(card_w, card_h, ref_h)
+    if ref_h and ref_h > 0 then return math.floor(ref_h * MARK_ASPECT) end
+    if card_h and card_h > 0 then return math.max(card_w, math.floor(card_h * MARK_ASPECT)) end
+    return card_w
+end
+
+local function _glyphSize(mark_w)
+    local px = math.max(Screen:scaleBySize(9), math.floor(mark_w * 0.132))
     return px
 end
 
@@ -370,10 +392,10 @@ end
 local function _coverFillBB(bb, img_w, img_h)
     local sw, sh = bb:getWidth(), bb:getHeight()
     if sw < sh then
-        return bb:scale(img_w, img_h)
+        return _scaleCover(bb, img_w, img_h)
     end
     local scaled_w = math.max(img_w, math.floor(sw * img_h / sh))
-    local filled   = bb:scale(scaled_w, img_h)
+    local filled   = _scaleCover(bb, scaled_w, img_h)
     if scaled_w <= img_w then
         return filled
     end
@@ -693,6 +715,12 @@ function RoundedCornerCard:paintTo(bb, x, y)
     -- (the opening-book squeeze in bookshelf_widget) can target the exact
     -- cover card rather than reconstructing layout geometry.
     self.dimen.x, self.dimen.y = x, y
+    -- A faded cover is see-through: what is behind the whole card is copied
+    -- now and mixed back over it at the end.
+    local see = nil
+    if self.fade_by and self.fade_by > 0 then
+        see = SeeThrough.take(bb, x, y, self.width, self.height)
+    end
     -- What is behind the corners, before the cover paints over it (see
     -- CornerKeep). An explicit bg_color -- the selection ring behind a
     -- selected cover -- is meant to show at the corner, so it still wins.
@@ -703,11 +731,9 @@ function RoundedCornerCard:paintTo(bb, x, y)
     if self.inner then
         self.inner:paintTo(bb, x + self.border_size, y + self.border_size)
     end
-    -- On-hold fade: blend the page colour over the cover image so the book
-    -- reads as shelved. Applied over the inner area only (inside the border),
-    -- BEFORE the corner mask + border so the rounded shape and frame stay
-    -- crisp on top of the wash.
-    if self.fade_by and self.fade_by > 0 then
+    -- The old fade, a white wash over the cover image, kept for a target
+    -- whose pixels could not be copied.
+    if self.fade_by and self.fade_by > 0 and not see then
         local b  = self.border_size
         local iw = self.width  - 2 * b
         local ih = self.height - 2 * b
@@ -850,6 +876,8 @@ function RoundedCornerCard:paintTo(bb, x, y)
         _paintColorSafeBorder(bb, x, y, self.width, self.height,
                               self.border_size, border_color, self.radius, true)
     end
+    -- Last, so the corners and the frame fade with the picture.
+    if see then SeeThrough.put(see, bb, self.fade_by) end
 end
 
 -- _renderCornerFlag helper widget: paints the top-left bulk-select
@@ -1022,6 +1050,15 @@ local SpineWidget = InputContainer:extend{
     -- does want -- it is the only cover on the shelf big enough to read
     -- them.
     suppress_number_badges = false,
+    -- "spines" on a spine shelf's face-out cover: its marks follow the "Show
+    -- on spine shelves" switches (lib/bookshelf_cover_marks, issue 597). nil
+    -- everywhere else, which is covers. With it set the page pill is that
+    -- switch's to decide, and suppress_number_badges only holds the series
+    -- pill back.
+    marks_surface = nil,
+    -- "spines" when the series pill on this face-out follows the spine shelf
+    -- switch (the reader asked for it there, issue 653); nil reads covers.
+    series_num_surface = nil,
     -- True when this cover renders inside a single-series view (drilled
     -- into a series stack OR a chip whose source.kind = "single_series").
     -- Consumed by _showSeriesNum's "in_series" three-state choice so the
@@ -1111,7 +1148,10 @@ end
 --   "never" / false        -> suppress everywhere
 -- Unset reads as "always" (the original boolean-true behaviour); fresh
 -- installs are seeded with "in_series" (BFont.maybeSeedFreshInstall).
-local function _showSeriesNum(in_series)
+-- surface: "spines" for a face-out beside spines whose reader asked for the
+-- pill there (issue 653); nil, covers, everywhere else.
+local function _showSeriesNum(in_series, surface)
+    if not Marks.shown("series_num", surface or "covers") then return false end
     local v = BookshelfSettings.read("show_series_num")
     if v == nil or v == true or v == "always" then return true end
     if v == "in_series"                       then return in_series == true end
@@ -1125,32 +1165,159 @@ end
 -- The copy is exactly what ImageWidget would make (the same scaleBlitBuffer
 -- to the same width and height), so nothing changes on screen.
 --
--- Each entry remembers the cached bitmap it was made from: a cover replaced
--- in the cache (a larger copy, a refresh) is a different bitmap, so the copy
--- is remade rather than served stale. A small LRU by count: the copies are
--- thumbnail-sized, and a page holds a few dozen at most.
-local THUMB_CAP = 96
-local _thumbs, _thumb_order = {}, {}
+-- Kept as sized entries of the cover cache (getSized), by book and size:
+-- dropped with the book's cover (drop) or a change of Image contrast
+-- (dropMemory), counted against its budget, and found BEFORE the cover they
+-- are made from (see the cache-first block of _renderCover). Kept 96 at
+-- most and valid only while their exact source bitmap stayed cached, a
+-- Decades list page's ~90 were made again on nearly every visit, pulling
+-- each source cover in from disk and pushing other shelves' covers out
+-- (0.7 s of a 1.4 s shelf switch on a PW5).
+-- _sameShape(bb, w, h) -> whether a cached copy can stand in for a w x h
+-- slot: its shape (h/w) within SAME_SHAPE_TOL of the slot's. The cover cache
+-- keeps one copy per book, made for whichever slot asked first, and a fill
+-- copy is cropped or stretched to that slot's shape: a cover-grid cell's
+-- copy of a landscape strip collection is a portrait crop of it. Reused for
+-- a slot of another shape (a spine shelf's face-out of that book) it was
+-- stretched across. The tolerance keeps ordinary covers sharing as before:
+-- a face-out box follows its own cover's shape, 1.46 beside 1.50.
+local SAME_SHAPE_TOL = 0.04
+local function _sameShape(bb, w, h)
+    local bw, bh = bb:getWidth(), bb:getHeight()
+    if not (bw and bh and bw > 0 and w > 0 and h > 0) then return false end
+    local a, b = bh / bw, h / w
+    return math.abs(a - b) <= SAME_SHAPE_TOL * b
+end
+SpineWidget._sameShape = _sameShape
+
 local function _thumbFor(fp, src, w, h)
-    local key = fp .. "|" .. w .. "x" .. h
-    local e = _thumbs[key]
-    if e and e.src == src then return e.bb end
+    local kept = ScaledCoverCache:getSized(fp, w, h)
+    if kept then return kept end
     local ok, scaled = pcall(function()
         return require("ui/renderimage"):scaleBlitBuffer(src, w, h, false)
     end)
     if not (ok and scaled) then return nil end
-    if not e then
-        _thumb_order[#_thumb_order + 1] = key
-        if #_thumb_order > THUMB_CAP then
-            -- Dropped, not freed: a widget on screen may still paint it, and
-            -- the FFI finaliser frees it once nothing does.
-            _thumbs[table.remove(_thumb_order, 1)] = nil
-        end
-    end
-    _thumbs[key] = { src = src, bb = scaled }
-    return scaled
+    -- Marked as boosted when the source was, or put() would boost it again.
+    return ScaledCoverCache:putSized(fp, w, h, _derived(src, scaled))
 end
 SpineWidget._thumbFor = _thumbFor
+
+-- A face-out's cover slot is its card less this border (the warm-up sizes by it).
+SpineWidget.CARD_BORDER = CARD_BORDER
+
+-- SpineWidget.externalCover(path, img_w, img_h, cover_fill) -> bb, fit, cached
+-- A cover from an image file (Hardcover's, or one the reader picked) for a
+-- slot of img_w x img_h. bb: what to paint, owned by the cache when it could
+-- be keyed; fit: true when it is not the slot's own size and has to be fitted
+-- (painted through width/height); cached: it came from the cache. nil when
+-- nothing could be loaded. The tile (_renderCover) and the warm-up of the
+-- covers ahead (warmFaceOut) both load through here, so a warmed one is the
+-- one the tile takes.
+--
+-- Cached keyed on the SOURCE FILE's identity rather than the book's path.
+-- Without this the image was decoded from disk on every single render:
+-- measured on a PW5, the hero cover of a book with a picked cover cost 361ms
+-- of a 496ms hero build, paid again on every rebuild, chip switch and book
+-- close. Why path+mtime+size instead of the book's filepath, which is what the
+-- rest of the cache is keyed on: an external cover can be REPLACED at any time
+-- (the cover picker, a Hardcover download), and nothing drops the cover cache
+-- when that happens. Keying on the file's identity means a replacement simply
+-- misses, instead of every writer having to remember to invalidate and one
+-- that forgets showing the old cover forever now that the cache is on disk.
+-- Costs one stat against a full decode.
+function SpineWidget.externalCover(path, img_w, img_h, cover_fill)
+    local ck = SpineWidget.externalCoverKey(path)
+    -- Same contract as the embedded cache-first path: usable only when the
+    -- cached bb covers the slot in both axes, and painted through
+    -- width/height so ImageWidget downscales (Kindle-safe direction).
+    if ck then
+        local cached = ScaledCoverCache:get(ck)
+        if cached
+                and cached:getWidth()  >= img_w
+                and cached:getHeight() >= img_h then
+            return cached, true, true
+        end
+    end
+    local ok_img, ImageSource = pcall(require, "lib/bookshelf_image_source")
+    local external_bb
+    if ok_img then
+        -- How big the file actually is, read from its header rather than
+        -- from a decode (ImageSource.probeSize). When it holds fewer
+        -- pixels than the slot wants, asking the renderer for slot-sized
+        -- output is an UPSCALE through MuPDF -- the direction that
+        -- corrupts on Kindle, which is why the embedded-cover path
+        -- uses bb:scale instead -- and it invents no detail either way.
+        -- Load it at its own size and grow it the safe way.
+        local nat_w, nat_h = ImageSource.probeSize(path)
+        if nat_w and nat_h and (nat_w < img_w or nat_h < img_h) then
+            local native = ImageSource.loadImageNative(path)
+            if native then
+                -- Owned by ImageSource's cache: copy it, never free it.
+                local ok_g, grown = pcall(function()
+                    if cover_fill then
+                        return _coverFillBB(native, img_w, img_h)
+                    end
+                    local sw, sh = native:getWidth(), native:getHeight()
+                    local f = math.min(img_w / sw, img_h / sh)
+                    return _scaleNearest(native, math.max(1, math.floor(sw * f)),
+                                         math.max(1, math.floor(sh * f)))
+                end)
+                if ok_g then external_bb = grown end
+            end
+        end
+        -- The file is big enough (or the header could not be read): the
+        -- renderer downscales, which is the safe direction.
+        if not external_bb then
+            external_bb = ImageSource.loadImage(path, img_w, img_h)
+        end
+    end
+    if not external_bb then return nil end
+    local paint_bb = external_bb
+    -- put() boosts after writing the raw disk copy; with no key to
+    -- cache under, boost it here.
+    if ck then
+        paint_bb = ScaledCoverCache:put(ck, external_bb)
+    else
+        _boostCover(external_bb)
+    end
+    return paint_bb, paint_bb ~= external_bb, false
+end
+
+-- SpineWidget.warmFaceOut(job) -> "already" | "decoded" | "failed".
+-- A Spines shelf's background warm-up (BookshelfWidget:_spineFaceOutJobs):
+-- the face-out tile's cover, made ahead at the size it draws at and by the
+-- same rules (_renderCover), so the turn finds it kept. "already" when the
+-- tile would take what the cache holds; otherwise one decode, filled to the
+-- slot and kept (and so written to disk: paid once per book, not per visit).
+-- job: { fp, w, h, ext }: the book, its cover slot (px, inside the card's
+-- border) and its own cover image if it has one, which is what the tile shows.
+function SpineWidget.warmFaceOut(job)
+    local fp, w, h = job.fp, job.w, job.h
+    if job.ext then
+        local bb, _fit, cached = SpineWidget.externalCover(job.ext, w, h, true)
+        if bb then return cached and "already" or "decoded" end
+        -- Nothing loaded from it (gone, unreadable): the tile falls through
+        -- to the book's own cover, so that is the one to warm.
+    end
+    if ScaledCoverCache:getSized(fp, w, h) then return "already" end
+    local cached = ScaledCoverCache:get(fp)
+    if cached and _sameShape(cached, w, h)
+            and cached:getWidth() >= w and cached:getHeight() >= h then
+        return "already"
+    end
+    local bb = _getRepo().getCoverBB(fp)
+    if not bb then return "failed" end
+    local scaled = _derived(bb, _coverFillBB(bb, w, h))
+    bb:free()
+    local effective = ScaledCoverCache:put(fp, scaled)
+    if effective ~= scaled then
+        -- put() kept a larger copy it holds: this one is kept on its own
+        -- if that copy is another shape, else it is not needed.
+        if _sameShape(effective, w, h) then scaled:free()
+        else ScaledCoverCache:putSized(fp, w, h, scaled) end
+    end
+    return "decoded"
+end
 
 function SpineWidget:init()
     self.dimen = Geom:new{ w = self.width, h = self.height }
@@ -1247,14 +1414,15 @@ function SpineWidget:_statusIndicators()
     if not (self.show_progress or self.show_status) then
         return { bar = false, bar_pct = 0, glyph = nil }
     end
-    local ind = CoverProgress.decide(self.book)
+    local ind = CoverProgress.decide(self.book, self.marks_surface)
     if self.show_progress then
         -- The page-count pill is a NUMBER BADGE, so it leaves with the series
         -- one; the bar and the glyphs stay. Decided here rather than at the
         -- paint site so every "which surface shows which chrome" rule lives
         -- in one function -- which is also the only way the split is
         -- testable (see tests/_test_spine_status_gate.lua).
-        if self.suppress_number_badges and ind.page_count then
+        if self.suppress_number_badges and ind.page_count
+                and not self.marks_surface then
             local copy = {}
             for k, v in pairs(ind) do copy[k] = v end
             copy.page_count = false
@@ -1274,6 +1442,8 @@ end
 
 function SpineWidget:_renderShadowedCard(inner)
     local card_w, card_h = self:_cardDimensions()
+    -- What every mark here is sized from (_markWidth).
+    local mark_w = _markWidth(card_w, card_h, self.mark_ref_h)
     local indicators     = self:_statusIndicators()
     local list_badges    = self.show_status and not self.show_progress
 
@@ -1318,6 +1488,8 @@ function SpineWidget:_renderShadowedCard(inner)
         -- A button does not cast a shadow. Suppressed here rather than by
         -- skipping the wrapper, so selection borders, badges and glyphs all
         -- still work on a flat tile.
+    elseif self.book and self.book.skeleton then
+        -- A stand-in while a source loads: flat on the page, no shadow.
     elseif self:_noShadow() and not self.force_shadow then
         -- #353: the reader asked for a flat grid. Checked after flat_card so
         -- that tile keeps its own reservation (see _cardDimensions).
@@ -1354,7 +1526,7 @@ function SpineWidget:_renderShadowedCard(inner)
     --    glyph sits inside the cover, bottom at card_h - 0.35*glyph_h).
     if indicators.glyph == "in_progress" then
         local colors = CoverProgress.resolvedColors()
-        local base_h  = _glyphSize(card_w)
+        local base_h  = _glyphSize(mark_w)
         local glyph_h = _badgeSize(base_h)
         local glyph_w = self:_glyphWidth(glyph_h)
         if glyph_w <= card_w * 0.4 then
@@ -1441,7 +1613,7 @@ function SpineWidget:_renderShadowedCard(inner)
     --     Drawn (not the nf pause-circle glyph) so it centres exactly, keeps
     --     opaque bars, and matches the other badges -- see buildPauseBadgeWidget.
     if indicators.on_hold and not self.is_bulk_selected then
-        local diameter = math.floor(card_w * 0.30)
+        local diameter = math.floor(mark_w * 0.30)
         if diameter > 0 then
             local colors = CoverProgress.resolvedColors()
             local badge = CoverProgress.buildPauseBadgeWidget(
@@ -1462,7 +1634,7 @@ function SpineWidget:_renderShadowedCard(inner)
     --     any cover. This is the pre-v2.1 design, restored as an opt-in
     --     after Reddit feedback that the v2.1 tickbox was too heavy.
     if indicators.glyph == "complete_bookmark" then
-        local base_h  = _glyphSize(card_w)
+        local base_h  = _glyphSize(mark_w)
         local glyph_h = _badgeSize(base_h)
         local glyph_w = self:_glyphWidth(glyph_h)
         if glyph_w <= card_w * 0.4 then
@@ -1758,52 +1930,37 @@ function SpineWidget:_renderShadowedCard(inner)
     --     render on. The hero card, folder cards and series stacks reuse
     --     SpineWidget with it off, and their card_w is the SLOT rather than the
     --     painted cover, so a right-anchored badge would hang off the artwork.
+    --
+    --     mark_downloaded: a folder or series stack's cover whose group says
+    --     something of it is on the device (a MangaDex title with chapters
+    --     downloaded) asks for the same tick on its front cover, with no
+    --     grid-cell badges of its own around it.
+    --
+    --     A list row's thumbnail (show_status without show_progress) wears
+    --     it too; a book marked downloaded_mark_off (the Downloaded shelf,
+    --     where every book is on the device) does not.
     local pill_owns_corner = want_page_count
-    if self.show_progress and self.book and self.book.downloaded
+    if (((self.show_progress or list_badges) and SpineWidget.wantsDownloadedMark(self.book))
+            or self.mark_downloaded)
             and not pill_owns_corner
             and not self.is_bulk_selected then
         -- 70% of the status-glyph size, matching the favourite glyph: the
         -- circled check is intrinsically wider than the bookmark at the same
         -- point size, so equal nominal sizes read as unequal weight.
-        local base_h  = math.floor(_glyphSize(card_w) * 0.70)
+        local base_h  = math.floor(_glyphSize(mark_w) * 0.70)
         local glyph_h = _badgeSize(base_h)
         local glyph_w = self:_glyphWidth(glyph_h)
         if glyph_w <= card_w * 0.4 then
-            local colors   = CoverProgress.resolvedColors()
-            local halo_w   = 1
-            -- Shadow extent must exceed halo_w to peek out from behind the
-            -- outline (same derivation as the favourite glyph).
-            local shadow_d = math.max(halo_w + 2, math.floor(glyph_h * 0.10))
-            -- Centre fill is badge_bg, the shared badge-surface colour: white
-            -- in day mode, and black in night mode so KOReader's framebuffer
-            -- inversion still displays it white. Reused rather than given its
-            -- own setting -- the tick is not a read status and does not earn a
-            -- colour row of its own.
-            local outlined = CoverProgress.buildHaloShadowedGlyphWidget(
-                CoverProgress.GLYPH_DOWNLOADED,
-                glyph_h,
-                halo_w,
-                shadow_d, shadow_d,  -- down-right
-                colors.border,          -- halo (shared "Border color")
-                colors.badge_bg,        -- centre fill
-                colors.shadow,          -- shadow (always dark on screen)
-                "symbols")
-            CoverProgress.registerRecolour(outlined, function(c)
-                return { halo = c.border, centre = c.badge_bg, shadow = c.shadow }
-            end)
-            -- True rendered height (memoized probe): the halo group's
-            -- synthetic dimen under-reports the paint footprint, and
-            -- Font:getFace at size N paints at ~N*1.35.
-            local widget_h = CoverProgress.glyphRenderedH(
-                CoverProgress.GLYPH_DOWNLOADED, glyph_h, "symbols")
-            -- Width comes from the glyph's nominal size plus the halo (the icon
-            -- is square in the face: 21x21 at 24px in the bundled symbols.ttf);
-            -- height from the MEASURED probe, because a symbols TextWidget is
-            -- ~1.35x its point size tall once ascent and descent are counted,
-            -- and anchoring the bottom on the nominal size would push the ink
-            -- past the cover's lower edge.
+            local halo_w = 1
+            local outlined, widget_h = SpineWidget.downloadedTickWidget(glyph_h, halo_w)
             local tick_x, tick_y = SpineWidget.downloadedTickOffset(
                 card_w, card_h, glyph_w, widget_h, halo_w)
+            -- On a stack the bottom of the cover is under the folder's
+            -- cardboard and the top-right holds its count: top-left, at
+            -- the same insets.
+            if self.mark_downloaded and not self.show_progress then
+                tick_x, tick_y = SpineWidget.downloadedTickTopLeft()
+            end
             children[#children + 1] = FrameContainer:new{
                 bordersize   = 0,
                 padding      = 0,
@@ -1825,7 +1982,7 @@ function SpineWidget:_renderShadowedCard(inner)
     -- Where the series number's pill starts, when there is one: the star
     -- rating's row must end before it (issue 538).
     local series_left
-    if self.show_progress and _showSeriesNum(self.in_series)
+    if self.show_progress and _showSeriesNum(self.in_series, self.series_num_surface)
             and not self.suppress_number_badges
             and self.book and self.book.series_num then
         local TextWidget     = require("lib/bookshelf_colour_text")
@@ -1841,25 +1998,10 @@ function SpineWidget:_renderShadowedCard(inner)
             padding_top    = Space.padding.small,
             padding_bottom = Space.padding.small,
             TextWidget:new{
-                -- "#\u{200A}N": HAIR SPACE between the hash and the
-                -- index for readability inside the small bold pill --
-                -- full word-space split it visually into two columns,
-                -- no space ran them together at smallinfofont(12),
-                -- and a THIN SPACE (\u{2009}) read as too wide. HAIR
-                -- SPACE is the narrowest standard typographic space
-                -- (~half of thin space), giving a hairline separation
-                -- that preserves the pill's compact silhouette
-                -- (issue #69).
-                -- "#\u{200A}N": HAIR SPACE between the hash and the
-                -- index for readability inside the small bold pill --
-                -- full word-space split it visually into two columns,
-                -- no space ran them together at smallinfofont(12),
-                -- and a THIN SPACE (\u{2009}) read as too wide. HAIR
-                -- SPACE is the narrowest standard typographic space
-                -- (~half of thin space), giving a hairline separation
-                -- that preserves the pill's compact silhouette
-                -- (issue #69). Mirrors the page-count pill below.
-                text = "#\xe2\x80\x8a" .. tostring(self.book.series_num),
+                -- "#4", or "Vol. 4" / "Ch. 153" for a MangaDex book, with a
+                -- HAIR SPACE before the number (lib/bookshelf_series_badge).
+                -- The pill is measured below, so the longer text fits.
+                text = require("lib/bookshelf_series_badge").text(self.book),
                 face = sn_face,
                 bold = sn_bold,
                 fgcolor = colors.badge_fg,
@@ -1894,13 +2036,27 @@ function SpineWidget:_renderShadowedCard(inner)
     if (not self.is_bulk_selected)
             and (not self.suppress_favorite_badge)
             and fp
-            and BookshelfSettings.nilOrTrue("show_fav_badge") then
+            and (Marks.shown("favorite", self.marks_surface)
+                 or require("lib/bookshelf_downloaded_mark").cloud(self.book)) then
         -- The corner shows a favourite's heart or star, or (issue 538) the
         -- book's star rating, for any book that has one.
         local badge_mode = CoverProgress.badgeMode()
-        local rating = badge_mode == "rating" and CoverProgress.coverRating(fp, self.book) or nil
+        -- Not on the device (a MangaDex chapter or volume only on the
+        -- server): a cloud in the favourite's place and its look - halo,
+        -- fill, shadow, size - so it reads with the rest of the cover marks
+        -- (maintainer). A book that is not on the device is in no
+        -- collection, so the two never meet.
+        local DM = require("lib/bookshelf_downloaded_mark")
+        -- On a spine shelf's face-out the status mark has the top-left: this
+        -- mark starts after it (face_lead), and the stars' room is less by it.
+        local face_lead = (self.favorite_top_right and (indicators.glyph or indicators.on_hold))
+            and (_badgeSize(_glyphSize(mark_w)) + Screen:scaleBySize(6)) or 0
+        local cloud = (self.show_progress or self.show_status) and DM.cloud(self.book)
+        local rating = (not cloud) and badge_mode == "rating" and CoverProgress.coverRating(fp, self.book) or nil
         local show_badge
-        if badge_mode == "rating" then
+        if cloud then
+            show_badge = true
+        elseif badge_mode == "rating" then
             show_badge = rating ~= nil
         else
             local rc_ok, rc = pcall(require, "readcollection")
@@ -1915,7 +2071,9 @@ function SpineWidget:_renderShadowedCard(inner)
             -- weight roughly in line. base_h is the unscaled footprint
             -- (for the inward-growth anchor); glyph_h applies the user's
             -- Cover badge size (issue #92).
-            local base_h  = math.floor(_glyphSize(card_w) * 0.70)
+            -- The cloud at the bookmark's size: at a face-out's 70% it was
+            -- too small beside the chapter label (maintainer, PW5).
+            local base_h  = math.floor(_glyphSize(mark_w) * (cloud and 1.0 or 0.70))
             local glyph_h = _badgeSize(base_h)
             local glyph_w = self:_glyphWidth(glyph_h)
             if glyph_w <= card_w * 0.4 then
@@ -1926,9 +2084,22 @@ function SpineWidget:_renderShadowedCard(inner)
                 local fav_icon  = badge_mode == "rating" and "star" or badge_mode
                 local fav_glyph = fav_icon == "star"
                     and CoverProgress.FAV_GLYPH_STAR or CoverProgress.FAV_GLYPH_HEART
+                if cloud then fav_glyph = DM.cloudGlyph(self.book) end
                 local fav_color = fav_icon == "star"
                     and colors.favorite_star or colors.favorite_heart
                 local halo_w   = 1
+                -- The cloud's own colours, whatever the theme: white with a
+                -- black outline (maintainer), its outline a touch heavier so
+                -- it reads as one. Painted inverted in night mode, so it
+                -- shows the same once KOReader inverts the screen.
+                local halo_c, centre_c = colors.border, fav_color
+                if cloud then
+                    local Blitbuffer = require("ffi/blitbuffer")
+                    local night = require("lib/bookshelf_night_mode_sync").active()
+                    halo_c   = night and Blitbuffer.COLOR_WHITE or Blitbuffer.COLOR_BLACK
+                    centre_c = night and Blitbuffer.COLOR_BLACK or Blitbuffer.COLOR_WHITE
+                    halo_w   = math.max(1, Screen:scaleBySize(1))
+                end
                 -- Shadow extent must exceed halo_w to peek out from
                 -- behind the outline. ~6% of glyph height keeps it
                 -- proportional across DPIs while always landing 1-2 px
@@ -1944,21 +2115,29 @@ function SpineWidget:_renderShadowedCard(inner)
                 local outlined
                 if rating then
                     outlined, glyph_w = self:_ratingBadge(rating, card_w, glyph_h,
-                                                          halo_w, shadow_d, colors, series_left)
+                                                          halo_w, shadow_d, colors, series_left, face_lead)
                 else
                     outlined = CoverProgress.buildHaloShadowedGlyphWidget(
                         fav_glyph,
                         glyph_h,
                         halo_w,
                         shadow_d, shadow_d,  -- down-right
-                        colors.border,          -- halo (shared "Border color")
-                        fav_color,              -- centre fill (per-icon, user-tunable)
+                        halo_c,                 -- halo (shared "Border color"; the cloud's black)
+                        centre_c,               -- centre fill (per-icon, user-tunable; the cloud's white)
                         colors.shadow,          -- shadow (always dark on screen)
                         "symbols")
                 end
                 -- The centre is per-icon, so the pick re-derives it rather
-                -- than capturing the colour this build happened to use.
+                -- than capturing the colour this build happened to use. The
+                -- cloud keeps its own: only a night flip turns it over.
                 CoverProgress.registerRecolour(outlined, function(c)
+                    if cloud then
+                        local Blitbuffer = require("ffi/blitbuffer")
+                        local night = require("lib/bookshelf_night_mode_sync").active()
+                        return { halo = night and Blitbuffer.COLOR_WHITE or Blitbuffer.COLOR_BLACK,
+                                 shadow = c.shadow,
+                                 centre = night and Blitbuffer.COLOR_BLACK or Blitbuffer.COLOR_WHITE }
+                    end
                     return { halo = c.border, shadow = c.shadow,
                              centre = fav_icon == "star"
                                  and c.favorite_star or c.favorite_heart }
@@ -1981,12 +2160,17 @@ function SpineWidget:_renderShadowedCard(inner)
                 -- scale, so the columns stay aligned as both grow) so the
                 -- two glyphs read as visually aligned in the same column.
                 local center_shift =
-                    math.floor((_badgeSize(_glyphSize(card_w)) - glyph_h) / 2)
+                    math.floor((_badgeSize(_glyphSize(mark_w)) - glyph_h) / 2)
                 local x_offset = _glyphLeftInset() - halo_w + center_shift
                 -- favorite_top_right (spine shelf face-outs): mirrored into
                 -- the top-right corner, the top-left holding the status glyphs.
+                -- A spine shelf's face-out: the heart, the stars or the cloud
+                -- keep the top edge's left, clear of the volume label in its
+                -- top-right (marks only read well along the top edge,
+                -- maintainer, PW5), beside a reading or finished mark when
+                -- one is there rather than on it.
                 if self.favorite_top_right then
-                    x_offset = card_w - x_offset - glyph_w - shadow_d
+                    x_offset = x_offset + face_lead
                 end
                 -- Zero-chrome wrapper purely so the painted rect gets
                 -- stamped (the halo/shadow group's synthetic dimen carries
@@ -2040,7 +2224,7 @@ end
 -- row fits, then shrinking to no less than 60%. Never a number: a lone star
 -- with a digit in it read as a one-star rating beside real ones (maintainer).
 -- series_left: that pill's left edge; the row must end before it.
-function SpineWidget:_ratingBadge(rating, card_w, glyph_h, halo_w, shadow_d, colors, series_left)
+function SpineWidget:_ratingBadge(rating, card_w, glyph_h, halo_w, shadow_d, colors, series_left, lead)
     local function outlined(text, size, w)
         local g = CoverProgress.buildHaloShadowedGlyphWidget(
             text, size, halo_w, shadow_d, shadow_d,
@@ -2058,37 +2242,44 @@ function SpineWidget:_ratingBadge(rating, card_w, glyph_h, halo_w, shadow_d, col
     end
     local stars = CoverProgress.ratingStars(rating)
     local room  = (series_left and (series_left - Space.px(2)) or (card_w - _glyphLeftInset()))
-                  - _glyphLeftInset()
+                  - _glyphLeftInset() - (lead or 0)
     local chrome = 2 * halo_w + shadow_d
     local row_w = textW(stars, glyph_h)
     if row_w + chrome <= room then
         return outlined(stars, glyph_h, row_w), row_w + chrome
     end
-    -- One widget per star (each glyph is three UTF-8 bytes, all PUA).
+    -- Not room for the row: the stars wrap, at their own size, as many to a
+    -- row as fit, the rest on the next (maintainer: squeezed or shrunk they
+    -- read badly). One widget per star (each glyph is three UTF-8 bytes).
     local glyphs = {}
     for g in stars:gmatch("[\xE0-\xEF][\x80-\xBF][\x80-\xBF]") do glyphs[#glyphs + 1] = g end
     local n = #glyphs
-    local MIN_STEP = 0.45   -- of a star's width: closer and they merge into a blob
-    local size = glyph_h
-    local gw   = textW(CoverProgress.RATING_GLYPH_FULL, size)
-    local tight = (n - 1) * gw * MIN_STEP + gw + chrome
-    if tight > room then
-        size = math.max(math.floor(glyph_h * 0.6 + 0.5), math.floor(glyph_h * room / tight))
-        gw   = textW(CoverProgress.RATING_GLYPH_FULL, size)
-    end
-    local step = gw
-    if n > 1 then
-        step = math.max(gw * MIN_STEP, math.min(gw, (room - gw - chrome) / (n - 1)))
-    end
-    local width = math.floor((n - 1) * step + 0.5) + gw + chrome
-    local first = outlined(glyphs[1], size, gw)
+    local gw = textW(CoverProgress.RATING_GLYPH_FULL, glyph_h)
+    local per = math.max(1, math.floor((room - chrome) / math.max(1, gw)))
+    -- Rank insignia: the rows as even as they go (five as three over two,
+    -- not four and a straggler), the longer ones on top, and each row centred
+    -- under the one above, so its stars sit in the gaps (maintainer).
+    local rows = math.ceil(n / per)
+    local counts = {}
+    local base, extra = math.floor(n / rows), n % rows
+    for r = 1, rows do counts[r] = base + ((r <= extra) and 1 or 0) end
+    local top = counts[1]
+    -- Rows nest a little into the gaps above them.
+    local line_h = math.floor(CoverProgress.glyphRenderedH(CoverProgress.RATING_GLYPH_FULL, glyph_h, "symbols") * 0.72 + 0.5)
+    local first = outlined(glyphs[1], glyph_h, gw)
+    local width = top * gw + chrome
     local group = OverlapGroup:new{
-        dimen = Geom:new{ w = width, h = first:getSize().h },
+        dimen = Geom:new{ w = width, h = first:getSize().h + (rows - 1) * line_h },
     }
-    for i = 1, n do
-        local w = (i == 1) and first or outlined(glyphs[i], size, gw)
-        w.overlap_offset = { math.floor((i - 1) * step + 0.5), 0 }
-        group[#group + 1] = w
+    local i = 0
+    for r = 1, rows do
+        local x0 = math.floor((top - counts[r]) * gw / 2 + 0.5)
+        for c = 1, counts[r] do
+            i = i + 1
+            local w = (i == 1) and first or outlined(glyphs[i], glyph_h, gw)
+            w.overlap_offset = { x0 + (c - 1) * gw, (r - 1) * line_h }
+            group[#group + 1] = w
+        end
     end
     return group, width
 end
@@ -2198,97 +2389,23 @@ function SpineWidget:_renderCover(bb)
     local external_cover = self.book and self.book.cover_image_path
 
     if external_cover then
-        -- Cache the scaled result, keyed on the SOURCE FILE's identity rather
-        -- than the book's path. Without this the image was decoded from disk on
-        -- every single render: measured on a PW5, the hero cover of a book with
-        -- a picked cover cost 361ms of a 496ms hero build, paid again on every
-        -- rebuild, chip switch and book close, because this branch sits above
-        -- the cache-first block below and never put anything back.
-        --
-        -- Why path+mtime+size instead of the book's filepath, which is what the
-        -- rest of the cache is keyed on: an external cover can be REPLACED at
-        -- any time (the cover picker, a Hardcover download), and nothing today
-        -- drops the cover cache when that happens -- it did not have to, since
-        -- this path never cached. Keying on the file's identity means a
-        -- replacement simply misses, instead of every writer having to remember
-        -- to invalidate and one that forgets showing the old cover forever now
-        -- that the cache is on disk. Costs one stat against a full decode.
-        local ck = SpineWidget.externalCoverKey(external_cover)
-        -- Same contract as the embedded cache-first path: usable only when the
-        -- cached bb covers the slot in both axes, and painted through
-        -- width/height so ImageWidget downscales (Kindle-safe direction).
-        if ck then
-            local cached = ScaledCoverCache:get(ck)
-            if cached
-                    and cached:getWidth()  >= img_w
-                    and cached:getHeight() >= img_h then
-                local img_args = {
-                    image            = cached,
-                    image_disposable = false,
-                    width            = img_w,
-                    height           = img_h,
-                }
-                if not self.cover_fill then img_args.scale_factor = 0 end
-                return self:_wrapCoverInCard(
-                    ImageWidget:new(img_args), card_w, card_h, border)
-            end
-        end
-        local ok_img, ImageSource = pcall(require, "lib/bookshelf_image_source")
-        local external_bb
-        if ok_img then
-            -- How big the file actually is, read from its header rather than
-            -- from a decode (ImageSource.probeSize). When it holds fewer
-            -- pixels than the slot wants, asking the renderer for slot-sized
-            -- output is an UPSCALE through MuPDF -- the direction that
-            -- corrupts on Kindle, which is why the embedded-cover path below
-            -- uses bb:scale instead -- and it invents no detail either way.
-            -- Load it at its own size and grow it the safe way.
-            local nat_w, nat_h = ImageSource.probeSize(external_cover)
-            if nat_w and nat_h and (nat_w < img_w or nat_h < img_h) then
-                local native = ImageSource.loadImageNative(external_cover)
-                if native then
-                    -- Owned by ImageSource's cache: copy it, never free it.
-                    local ok_g, grown = pcall(function()
-                        if self.cover_fill then
-                            return _coverFillBB(native, img_w, img_h)
-                        end
-                        local sw, sh = native:getWidth(), native:getHeight()
-                        local f = math.min(img_w / sw, img_h / sh)
-                        return native:scale(math.max(1, math.floor(sw * f)),
-                                            math.max(1, math.floor(sh * f)))
-                    end)
-                    if ok_g then external_bb = grown end
-                end
-            end
-            -- The file is big enough (or the header could not be read): the
-            -- renderer downscales, which is the safe direction.
-            if not external_bb then
-                external_bb = ImageSource.loadImage(external_cover, img_w, img_h)
-            end
-        end
-        if external_bb then
-            local paint_bb = external_bb
-            -- put() boosts after writing the raw disk copy; with no key to
-            -- cache under, boost it here.
-            if ck then
-                paint_bb = ScaledCoverCache:put(ck, external_bb)
-            else
-                _boostCover(external_bb)
-            end
+        -- Loaded and cached by SpineWidget.externalCover, which the warm-up
+        -- of a Spines shelf's covers ahead uses too (warmFaceOut).
+        local paint_bb, fit = SpineWidget.externalCover(external_cover, img_w, img_h, self.cover_fill)
+        if paint_bb then
             local img_args = {
                 image            = paint_bb,
                 image_disposable = false,
             }
-            if paint_bb == external_bb then
-                -- Ours, loaded at exactly this slot's size.
-                img_args.scale_factor = 1
-            else
-                -- put() kept a bigger entry (a hero render seeded it). It is
-                -- not this slot's size, so it has to be fitted like a cache hit
-                -- rather than painted 1:1.
+            if fit then
+                -- Not this slot's own size (a cache hit, or put() kept a
+                -- bigger entry a hero render seeded): fitted to the slot.
                 img_args.width  = img_w
                 img_args.height = img_h
                 if not self.cover_fill then img_args.scale_factor = 0 end
+            else
+                -- Ours, loaded at exactly this slot's size.
+                img_args.scale_factor = 1
             end
             return self:_wrapCoverInCard(
                 ImageWidget:new(img_args), card_w, card_h, border)
@@ -2318,8 +2435,27 @@ function SpineWidget:_renderCover(bb)
     -- fallback below grows it rather than show a placeholder when BIM has
     -- nothing to decode.
     local cached_any
+    -- A thumbnail already made at this size (_thumbFor): no need for the
+    -- cover it was made from, which may have to come in from disk.
+    local kept = fp and self.cover_fill and ScaledCoverCache:getSized(fp, img_w, img_h)
+    if kept then
+        if bb and ((self.cover_bb == nil) or self.cover_bb_disposable) then
+            bb:free()
+        end
+        return self:_wrapCoverInCard(ImageWidget:new{
+            image            = kept,
+            image_disposable = false,    -- cache owns lifetime
+            width            = img_w,
+            height           = img_h,
+        }, card_w, card_h, border)
+    end
     if fp then
         local cached = ScaledCoverCache:get(fp)
+        -- A copy made for a slot of another shape is no use here, at any
+        -- size (_sameShape): this slot is made from the cover itself.
+        if cached and self.cover_fill and not _sameShape(cached, img_w, img_h) then
+            cached = nil
+        end
         cached_any = cached
         if cached
                 and cached:getWidth()  >= img_w
@@ -2390,6 +2526,9 @@ function SpineWidget:_renderCover(bb)
             bb = HeroTier:take(fp)
         end
         if not bb then
+            -- A decode is a natural pause for a page built in steps
+            -- (bookshelf_slice); anywhere else this does nothing.
+            _sliceCheck()
             bb = fp and _getRepo().getCoverBB(fp)
         end
         if not bb and cached_any then
@@ -2407,8 +2546,8 @@ function SpineWidget:_renderCover(bb)
                 else
                     local sw, sh = cached_any:getWidth(), cached_any:getHeight()
                     local f = math.min(img_w / sw, img_h / sh)
-                    grown = cached_any:scale(math.max(1, math.floor(sw * f)),
-                                             math.max(1, math.floor(sh * f)))
+                    grown = _scaleNearest(cached_any, math.max(1, math.floor(sw * f)),
+                                          math.max(1, math.floor(sh * f)))
                 end
             end)
             if ok_g and grown then
@@ -2475,6 +2614,12 @@ function SpineWidget:_renderCover(bb)
             -- disposable on the ImageWidget below ONLY when we use it
             -- (we never do — we always use the return value).
             local effective = ScaledCoverCache:put(fp, scaled_bb)
+            -- put() keeps a larger copy it already holds, and that one may
+            -- be another slot's shape: then this slot's copy is kept on its
+            -- own, by size (getSized above finds it next time).
+            if effective ~= scaled_bb and not _sameShape(effective, img_w, img_h) then
+                effective = ScaledCoverCache:putSized(fp, img_w, img_h, scaled_bb)
+            end
             local img_args = {
                 image            = effective,
                 image_disposable = false,  -- cache owns lifetime
@@ -2611,11 +2756,11 @@ function SpineWidget:_renderDraftCover(fp, img_w, img_h, card_w, card_h, border)
         if not self.cover_fill then img_args.scale_factor = 0 end
         return self:_wrapCoverInCard(ImageWidget:new(img_args), card_w, card_h, border)
     end
-    -- Cached smaller than the slot: upscale via bb:scale (Lua nearest-neighbour,
+    -- Cached smaller than the slot: upscale by nearest neighbour (Scale.nearest,
     -- Kindle-safe in both directions; MuPDF upscale corrupts). Private copy,
     -- owned by this widget.
     local scaled = self.cover_fill and _coverFillBB(src, img_w, img_h)
-        or src:scale(img_w, img_h)
+        or _scaleNearest(src, img_w, img_h)
     return self:_wrapCoverInCard(
         ImageWidget:new{
             image            = scaled,
@@ -2665,19 +2810,42 @@ function SpineWidget:_renderCoverAlignTop(card_w, card_h, border, img_w, img_h)
             _draft_total = _draft_total + 1
             return self:_renderFallback()
         else
-            bb, owned = fp and _getRepo().getCoverBB(fp), true
+            -- Kept at this size from an earlier paint (getSized): cache-owned,
+            -- never freed. Without it every paint decoded and Lua-scaled the
+            -- cover again, most of a Series shelf's page turn.
+            local kept = fp and ScaledCoverCache:getSized(fp, img_w, nat_h, "top")
+            if kept then
+                cover_widget = ImageWidget:new{
+                    image            = kept,
+                    image_disposable = false,
+                    scale_factor     = 1,
+                }
+            else
+                _sliceCheck()   -- see the grid decode
+                bb, owned = fp and _getRepo().getCoverBB(fp), true
+            end
         end
-        if not bb then return self:_renderFallback() end
-        local scaled_bb = _derived(bb, bb:scale(img_w, nat_h))   -- new bb; leaves bb intact
-        if owned then bb:free() end
-        -- A copy of a boosted picture (a collage) is marked by _derived and
-        -- left alone.
-        _boostCover(scaled_bb)
-        cover_widget = ImageWidget:new{
-            image            = scaled_bb,
-            image_disposable = true,
-            scale_factor     = 1,
-        }
+        if not cover_widget then
+            if not bb then return self:_renderFallback() end
+            local scaled_bb = _derived(bb, _scaleCover(bb, img_w, nat_h))   -- new bb; leaves bb intact
+            if owned then bb:free() end
+            local disposable = true
+            if fp and not self.cover_bb then
+                -- BIM's own cover for this book: keep it at this size. put()
+                -- boosts it (once) and owns it from here.
+                scaled_bb = ScaledCoverCache:putSized(fp, img_w, nat_h, scaled_bb, "top")
+                disposable = false
+            else
+                -- A copy of a boosted picture (a collage) is marked by
+                -- _derived and left alone.
+                _boostCover(scaled_bb)
+            end
+            cover_widget = ImageWidget:new{
+                image            = scaled_bb,
+                image_disposable = disposable,
+                scale_factor     = 1,
+            }
+        end
     end
 
     return self:_wrapCoverInCard(
@@ -2706,6 +2874,15 @@ function SpineWidget:_frameColor(colors)
     return colors.border
 end
 
+-- isFaded() -> is this cover drawn faded? The card asks, and so does the
+-- page block above a face-out on a spine shelf, which fades with it.
+function SpineWidget:isFaded()
+    -- A stand-in while a source loads: faded like an on-hold book.
+    if self.book and self.book.skeleton then return true end
+    return not self.is_selected and not self.is_bulk_selected
+        and self:_statusIndicators().on_hold_fade or false
+end
+
 function SpineWidget:_wrapCoverInCard(cover_inner, card_w, card_h, border)
     -- Faded on-hold books are fully recessed: faded toward the page
     -- background, no border, and no drop shadow (the shadow is skipped in
@@ -2716,8 +2893,7 @@ function SpineWidget:_wrapCoverInCard(cover_inner, card_w, card_h, border)
     -- but set neither flag, so they stay clean by construction. Excluded
     -- while selected (current-book ring) or bulk-selected, which own their
     -- cover chrome.
-    local on_hold_fade = not self.is_selected and not self.is_bulk_selected
-        and self:_statusIndicators().on_hold_fade or false
+    local on_hold_fade = self:isFaded()
     local cover_args = {
         inner       = cover_inner,
         width       = card_w,
@@ -2788,6 +2964,18 @@ function SpineWidget:_wrapCoverInCard(cover_inner, card_w, card_h, border)
     return (self:_renderShadowedCard(cover))
 end
 
+-- fallbackText(book) -> title, subtitle, tint: what a coverless book's made
+-- cover prints. The title large and the author below, unless the record
+-- carries its own (cover_text: a MangaDex chapter's "Ch. 153" over its name),
+-- which may ask for the spine's colour round it (tint).
+function SpineWidget.fallbackText(book)
+    local ct = type(book) == "table" and type(book.cover_text) == "table" and book.cover_text or nil
+    if ct then
+        return ct.title or (book.title) or "?", ct.subtitle or "", ct.tint == true
+    end
+    return (book and book.title) or "?", (book and book.author) or "", false
+end
+
 function SpineWidget:_renderFallback()
     local TextBoxWidget   = require("ui/widget/textboxwidget")
     local TextWidget      = require("lib/bookshelf_colour_text")
@@ -2817,7 +3005,7 @@ function SpineWidget:_renderFallback()
     -- rounded pill sits within the paper-tone bottom strip with the same
     -- breathing room above the bar as below it (bar_pad on each side).
     local inset_v_bottom = inset_v_top
-    if self.show_progress and CoverProgress.decide(self.book).bar then
+    if self.show_progress and CoverProgress.decide(self.book, self.marks_surface).bar then
         local needed = CARD_BORDER + 2 * _barBottomPadding() + _barHeight()
         if needed > inset_v_bottom then inset_v_bottom = needed end
     end
@@ -2845,21 +3033,38 @@ function SpineWidget:_renderFallback()
     --    strictly positive. So the floor is exactly the real failure condition,
     --    measured against the face that is about to render, and no grid slot
     --    that can hold a word ever trips it.
+    local skeleton = self.book and self.book.skeleton
     local function bareCard()
+        -- A stand-in while a source loads: a grey card with no border that
+        -- the page shows through (the fade an on-hold cover gets).
+        local b = skeleton and 0 or border
         local plain = ColorSafeFrame:new{
-            bordersize = border,
+            bordersize = b,
             color      = self:_frameColor(colors),
             radius     = self:_squareCorners() and 0 or CARD_RADIUS,
             padding    = 0,
-            background = outer_bg,
+            background = skeleton and Blitbuffer.gray(0.3) or outer_bg,
             Widget:new{ dimen = Geom:new{
-                w = math.max(1, card_w - border * 2),
-                h = math.max(1, card_h - border * 2),
+                w = math.max(1, card_w - b * 2),
+                h = math.max(1, card_h - b * 2),
             } },
         }
+        if skeleton then
+            local inner = plain
+            plain = Widget:new{ dimen = Geom:new{ w = card_w, h = card_h } }
+            function plain:getSize() return inner:getSize() end
+            function plain:paintTo(bb, x, y)
+                self.dimen.x, self.dimen.y = x, y
+                local sz = inner:getSize()
+                local see = SeeThrough.take(bb, x, y, sz.w, sz.h)
+                inner:paintTo(bb, x, y)
+                if see then SeeThrough.put(see, bb, CoverProgress.FADE_STRENGTH) end
+            end
+        end
         self._cover_card = plain
         return (self:_renderShadowedCard(plain))
     end
+    if skeleton then return bareCard() end
     -- A patch's own placeholder, drawn inside the same frame (PR 515).
     local Placeholders = require("lib/bookshelf_placeholders")
     if Placeholders.any() then
@@ -2900,8 +3105,7 @@ function SpineWidget:_renderFallback()
 
     -- Title text: cap height so a 4-line title still leaves room for
     -- the rule + author below.
-    local title_text  = (self.book and self.book.title) or "?"
-    local author_text = (self.book and self.book.author) or ""
+    local title_text, author_text, tint = SpineWidget.fallbackText(self.book)
 
     -- Fonts grow to fill the slot rather than sitting at a fixed size that
     -- looks tiny on a large or high-DPI cover (the whole point of this
@@ -3145,6 +3349,14 @@ function SpineWidget:_renderFallback()
     -- white in day, the lighter grey in night - so the tile reads as a clean
     -- button rather than the paper-tone card of a book placeholder.
     if self.flat_card then outer_bg = inner_bg end
+    -- A made cover that asks for it wears the spine's colour round its
+    -- paper panel, so it reads as the same book spine out.
+    if tint and not self.flat_card then
+        local ok_t, c = pcall(function()
+            return require("lib/bookshelf_spine_shelf").placeholderTint(self.book)
+        end)
+        if ok_t and c then outer_bg = c end
+    end
     local inner_frame = ColorSafeFrame:new{
         bordersize = self.flat_card and 0 or Size.border.thin,
         color      = self:_frameColor(colors),
@@ -3320,6 +3532,53 @@ function SpineWidget.downloadedTickOffset(card_w, card_h, glyph_w, widget_h, hal
     return x, y
 end
 
+-- SpineWidget.wantsDownloadedMark(book): lib/bookshelf_downloaded_mark's
+-- rule, here for the stacks that already hold SpineWidget.
+function SpineWidget.wantsDownloadedMark(book) return require("lib/bookshelf_downloaded_mark").wanted(book) end
+
+-- SpineWidget.downloadedTickWidget(glyph_h, halo_w) -> widget, rendered height:
+-- the downloaded tick, haloed and shadowed like the favourite glyph, for any
+-- surface that draws it (a cover's corner, a series box's front).
+function SpineWidget.downloadedTickWidget(glyph_h, halo_w, glyph)
+    halo_w = halo_w or 1
+    glyph = glyph or CoverProgress.GLYPH_DOWNLOADED
+    local colors   = CoverProgress.resolvedColors()
+    -- Shadow extent must exceed halo_w to peek out from behind the
+    -- outline (same derivation as the favourite glyph).
+    local shadow_d = math.max(halo_w + 2, math.floor(glyph_h * 0.10))
+    -- Centre fill is badge_bg, the shared badge-surface colour: white
+    -- in day mode, and black in night mode so KOReader's framebuffer
+    -- inversion still displays it white. Reused rather than given its
+    -- own setting -- the tick is not a read status and does not earn a
+    -- colour row of its own.
+    local outlined = CoverProgress.buildHaloShadowedGlyphWidget(
+        glyph,
+        glyph_h,
+        halo_w,
+        shadow_d, shadow_d,  -- down-right
+        colors.border,          -- halo (shared "Border color")
+        colors.badge_bg,        -- centre fill
+        colors.shadow,          -- shadow (always dark on screen)
+        "symbols")
+    CoverProgress.registerRecolour(outlined, function(c)
+        return { halo = c.border, centre = c.badge_bg, shadow = c.shadow }
+    end)
+    -- True rendered height (memoized probe): the halo group's synthetic
+    -- dimen under-reports the paint footprint, and Font:getFace at size N
+    -- paints at ~N*1.35. Width comes from the glyph's nominal size plus the
+    -- halo (the icon is square in the face: 21x21 at 24px in the bundled
+    -- symbols.ttf).
+    local widget_h = CoverProgress.glyphRenderedH(glyph, glyph_h, "symbols")
+    return outlined, widget_h
+end
+
+-- SpineWidget.downloadedTickTopLeft() -> x, y: the tick on a folder or series
+-- stack's cover (mark_downloaded), inset from the top-left as the grid's is
+-- from the bottom-right.
+function SpineWidget.downloadedTickTopLeft()
+    return CARD_BORDER + _barSideMargin(), CARD_BORDER + _barBottomPadding()
+end
+
 -- SpineWidget.externalCoverKey(path) -- ScaledCoverCache key for an external
 -- cover FILE (a cover the user picked, or one an enricher downloaded), or nil
 -- when there is no such file to key on.
@@ -3427,12 +3686,12 @@ function SpineWidget.repaintOverhangGlyphs(spine, bb)
     end
 end
 
--- badgeOverhang(card_w) -> how far the status glyphs (favourite above, the
+-- badgeOverhang(card_w, card_h) -> how far the status glyphs (favourite above, the
 -- bookmarks and tick below) can reach past a card of that width, at the
 -- reader's Cover badge size. For a caller drawing a cover with no room around
 -- it, such as a micro-module card that clips to what it returns.
-function SpineWidget.badgeOverhang(card_w)
-    return math.ceil(CoverProgress.badgeSize(_glyphSize(card_w)) * 0.6)
+function SpineWidget.badgeOverhang(card_w, card_h)
+    return math.ceil(CoverProgress.badgeSize(_glyphSize(_markWidth(card_w, card_h))) * 0.6)
 end
 
 -- What a card on the cover shelf stands on, for something that is not a

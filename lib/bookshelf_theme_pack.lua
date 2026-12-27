@@ -42,6 +42,9 @@ M.PLANK_SETTING     = "theme_plank_pack"
 -- and with it off the shelf has its coloured plank.
 M.WOOD_SETTING      = "plank_wood"
 M.SCAN_TTL          = 15
+-- How long a scan stands, once SCAN_TTL lapses, while nothing it read has a
+-- new mtime (see M.theme). Ornaments' WINDOW_TTL, for the same reason.
+M.WINDOW_TTL        = 600
 M.MANIFEST          = "theme.json"
 M._clock            = os.time
 
@@ -58,6 +61,7 @@ M.COLOUR_NAMES = {
     ["finished bookmark"]    = "complete_bookmark_color",
     ["favourite star"]       = "favorite_star_color",
     ["favourite heart"]      = "favorite_heart_color",
+    ["rating stars"]         = "rating_star_color",
     ["badge text"]           = "badge_fg",
     ["badge background"]     = "badge_bg",
     ["menu bar"]             = "chrome_bg",
@@ -92,7 +96,7 @@ end
 local function save(k, v)
     local s = store(); if not s then return end
     -- Deferred with the ornaments while the browser is open (Orn.beginDeferred).
-    local O = M._orn or package.loaded["lib/bookshelf_ornaments"]
+    local O = M._orn or (type(package.loaded["lib/bookshelf_ornaments"]) == "table" and package.loaded["lib/bookshelf_ornaments"] or nil)
     if O and O._defer and s.saveDeferred then s.saveDeferred(k, v) return end
     s.save(k, v); if s.flush then pcall(s.flush) end
 end
@@ -200,7 +204,37 @@ function M._plankPart(file)
     return name, part
 end
 
+-- scanStamp(pdir, tdir, names, now) -> the pack folder, the theme folder and
+-- each file a scan read (the listing's names), with their mtimes, as one
+-- string; stats only. nil when any of them changed within MTIME_STEP of
+-- `now`: a later write in that same step would not move its mtime. FAT
+-- (Kobo storage, the vfat under the Kindle's FUSE mount) keeps mtimes in
+-- 2 s steps, so a mtime of now-1 is not yet to be trusted either.
+M.MTIME_STEP = 2
+local function scanStamp(pdir, tdir, names, now)
+    local f = fs()
+    local parts = {}
+    local function add(path)
+        local m = path and f.attributes(path, "modification") or nil
+        if m and m > now - M.MTIME_STEP then return false end
+        parts[#parts + 1] = tostring(path) .. "\3" .. tostring(m)
+        return true
+    end
+    if not (add(pdir) and add(tdir)) then return nil end
+    for _i, n in ipairs(names) do
+        if not add(tdir .. "/" .. n) then return nil end
+    end
+    return table.concat(parts, "\4")
+end
+
 -- theme(pack) -> what the pack's theme/ holds (fields nil when absent).
+--
+-- Listed again once SCAN_TTL lapses, unless the last scan is under
+-- WINDOW_TTL old and nothing it read has moved (scanStamp): then it stands
+-- for another SCAN_TTL. A listing reads the folder and every file's mode and
+-- parses the JSON; a stamp is a stat per file. A delete does not move the
+-- folder's mtime on the Kindle's FUSE mount (lib/bookshelf_asset_folder),
+-- but the deleted file's own stat shows it; an added file moves the folder's.
 M._cache = {}
 function M.theme(pack)
     local now = M._clock()
@@ -212,12 +246,19 @@ function M.theme(pack)
     local pdir = (O.packDir and O.packDir(pack))
                  or (O.dir() and (O.dir() .. "/" .. pack)) or nil
     local tdir = pdir and (pdir .. "/" .. M.SUBDIR) or nil
+    if hit and hit.stamp and M.SCAN_TTL > 0 and M.WINDOW_TTL > 0
+            and (now - hit.scanned) < M.WINDOW_TTL
+            and scanStamp(pdir, tdir, hit.names, now) == hit.stamp then
+        hit.at = now
+        return hit.v
+    end
     -- exists: the pack folder is there, checked once per scan rather than on
     -- every colour read (a stat is dear on a Kindle's FUSE storage).
     local v = { dir = tdir, planks = {},
                 exists = pdir and fs().attributes(pdir, "mode") == "directory" or false }
+    local names = {}
     if tdir and fs().attributes(tdir, "mode") == "directory" then
-        local names = listDir(tdir)
+        names = listDir(tdir)
         local w = {}
         local planks = {}          -- by name ("" = the unnamed plank)
         for _i, n in ipairs(names) do
@@ -248,7 +289,8 @@ function M.theme(pack)
             return (a.name or ""):lower() < (b.name or ""):lower()
         end)
     end
-    M._cache[pack] = { at = now, v = v }
+    M._cache[pack] = { at = now, scanned = now, v = v, names = names,
+                       stamp = scanStamp(pdir, tdir, names, now) }
     return v
 end
 
@@ -325,7 +367,10 @@ function M.mineName() return _("Custom theme") end
 -- get packs: the shop's link and QR code are out of the text, so a
 -- translation cannot break them.
 function M.addThemeLabel() return _("Add theme pack\xE2\x80\xA6") end
-function M.showAddThemeInfo()
+-- opts (optional): before_install, run as the install session starts (the
+-- Theme library passes its own close: open underneath, it would go on
+-- listing the themes it was opened with); after_install, run as it ends.
+function M.showAddThemeInfo(opts)
     local T = require("ffi/util").template
     -- A findable path: the settings dir can be relative.
     local dir = require("lib/bookshelf_ornaments").dir() or "?"
@@ -337,7 +382,19 @@ function M.showAddThemeInfo()
         text = T(_("A theme pack brings a wallpaper, a plank, colors and ornaments together, and is chosen here. To add one, copy its folder into\n%1\nthen open the Theme library again.\n\nYou can edit any theme freely; your changes stay with it, and Reset brings back the original."),
             real or dir),
         shop = _("Ready-made theme packs"),
+        extra = M._installExtra(opts and opts.before_install, opts and opts.after_install),
     }
+end
+-- The "Install from phone or computer" button under the shop link, when
+-- this KOReader has what the install session needs (bookshelf_pack_install).
+function M._installExtra(before, after)
+    local ok, PackInstall = pcall(require, "lib/bookshelf_pack_install")
+    if not (ok and type(PackInstall) == "table" and PackInstall.available
+            and PackInstall.available()) then
+        return nil
+    end
+    return { text = _("Install from phone or computer"),
+             callback = function() PackInstall.start(before, after) end }
 end
 function M.plainName() return _("Plain") end
 

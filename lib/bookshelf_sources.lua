@@ -47,11 +47,49 @@ Spec fields (label, available, and one of list / fetch are required):
                  record's own `drill` field.
     refresh      function(source, drill, done), the reader swiped down to
                  refresh. Call done() when there is something new to show.
+    spines       true: a fetch-mode shelf may be shown as Spines (issue 588).
+                 On Spines, fetch is asked for its records with a large limit
+                 (the whole level, from offset 0), as a spine shelf lays out
+                 the whole list; answer with what you hold, and call
+                 sourceChanged when more arrives. List mode always has Spines.
     remote_prefix a filepath prefix ("komga://") marking records that are not
                  files on the device: Bookshelf then never looks for a sidecar,
                  a KOReader cover or statistics for them.
     info         function(record, ctx), long-press on a remote record. Default:
                  a short message with the title and author.
+    shelf_name   function(source) -> the name a shelf of this source gets of
+                 itself (a new shelf, and the shelf name dialog's Default).
+                 Default: the source's label.
+    detail       function(record, ctx) -> model or nil: a remote record shown
+                 in Bookshelf's own book popup (its header, Description and
+                 Tags) with the source's actions in place of the Edit tab.
+                 model = { description = text, facts = { line, ... },
+                 actions_label = tab name, actions = { { id, icon, text,
+                 callback, enabled, on }, ... }, open_text = footer label,
+                 open = function() }. Wins over info where it gives a model.
+    search       function(source, ctx) -> true when the source opened a search
+                 of its own: the search button on one of its shelves (or in
+                 one of its folders). ctx.widget is the shelf, ctx.prefill the
+                 text to start from (a search being edited). Default, or
+                 false: Bookshelf's library search.
+    search_anywhere function(query, ctx) -> true when the source showed its
+                 results for `query`: offered from the library search on any
+                 shelf, beside "Search my library", while the source is
+                 available. ctx.widget is the shelf.
+    search_anywhere_text function() -> the button's text ("Search MangaDex").
+    local_detail function(book, ctx) -> model or nil: one of the source's
+                 books that is a file on the device (a download), shown with
+                 Bookshelf's own Edit tab and, beside it, a tab of the
+                 source's own actions (model.actions_label, model.actions as
+                 for detail). nil: no such tab.
+    folder_info  function(record, ctx), long-press on a folder record (or a
+                 box set standing for one). Default: nothing.
+    empty        function(source, drill) -> title, hint[, { loading = true }]:
+                 what an empty level says (offline, signed out, nothing yet),
+                 in place of Bookshelf's generic "No books" message. With
+                 { loading = true } the level is on its way rather than
+                 empty: a quiet line on the page, not the empty-shelf card.
+                 Fetch mode.
     pick         function(draft, done), the source's row in the shelf source
                  picker was tapped. Fill draft.source (kind is already set; add
                  whatever identifies what to show) and call done(), or
@@ -80,7 +118,9 @@ record with `source_kind` so it can find its way back. In fetch mode a record
 with `is_folder = true` is a folder: it draws as a navigation tile, and tapping
 it drills in (see open_folder); it may carry `cover_image_path` (then it draws
 in the shelf's folder style) and `book_count` / `finished_count` /
-`finished_total` for its badge.
+`finished_total` for its badge. A folder with `series = true` is a series:
+on a shelf with series boxes, one carrying `books` stands as a box set of
+them (tapping the box drills in, as tapping the folder does).
 
 A spec is checked when it is registered and every call into it is pcall'd, so a
 broken source degrades to an empty shelf rather than taking Bookshelf down.
@@ -99,7 +139,7 @@ local _specs = {}   -- id -> spec
 local RESERVED = {}
 for k in ("all library recent latest favorites folder folder_flat series authors "
           .. "genres tags formats ratings languages statuses collection tag genre "
-          .. "author single_series status format rating language opds search "
+          .. "author single_series status format rating language decades decade opds search "
           .. "shelves none"):gmatch("%S+") do
     RESERVED[k] = true
 end
@@ -126,10 +166,15 @@ function M.register(id, spec)
     local has_list, has_fetch = type(spec.list) == "function", type(spec.fetch) == "function"
     if has_list == has_fetch then return false, "give exactly one of list or fetch" end
     for _i, f in ipairs({ "cover", "owns", "open", "invalidate", "new_shelf",
-                          "open_folder", "refresh", "info", "pick", "editor_rows" }) do
+                          "open_folder", "refresh", "info", "detail", "shelf_name", "folder_info", "pick", "search", "search_anywhere",
+                          "search_anywhere_text", "local_detail",
+                          "editor_rows", "empty" }) do
         if spec[f] ~= nil and type(spec[f]) ~= "function" then
             return false, f .. " must be a function"
         end
+    end
+    if spec.spines ~= nil and type(spec.spines) ~= "boolean" then
+        return false, "spines must be true or false"
     end
     if spec.remote_prefix ~= nil and (type(spec.remote_prefix) ~= "string"
             or not spec.remote_prefix:match("^%a[%w+.-]*://")) then
@@ -217,6 +262,15 @@ function M.isPaged(id)
     return spec ~= nil and type(spec.fetch) == "function"
 end
 
+-- spinesOk(id) -> may a shelf of this source be shown as Spines? List-mode
+-- sources and Bookshelf's own: yes. A fetch-mode source: only when its spec
+-- opts in (spines = true); otherwise it is a catalogue, which has no spines.
+function M.spinesOk(id)
+    local spec = M.get(id)
+    if not (spec and type(spec.fetch) == "function") then return true end
+    return spec.spines == true
+end
+
 -- editorRows(id, draft) -> rows or nil. A fetch-mode source's own buttons for
 -- the shelf editor (its list, sort and filter choices), in place of the
 -- "Server order" row. Checked and capped so a source cannot push the dialog
@@ -284,11 +338,48 @@ function M.fetch(id, source, drill, offset, limit)
                 if type(r.filepath) ~= "string" or r.filepath == "" then
                     r.filepath = id .. "://nav/" .. tostring(r.id or (offset or 0) + i)
                 end
+                -- A series (a manga, a comic run): with series boxes on, it
+                -- stands as a box set of its `books` rather than a run of
+                -- them (lib/bookshelf_series_boxes). Still a navigation
+                -- folder everywhere else.
+                if r.series == true then
+                    r.source_series = true
+                    r.series_name = r.series_name or r.title
+                end
+                -- On Spines a folder may carry its member records (issue
+                -- 588), standing as a run of their spines: they are this
+                -- source's books too.
+                if type(r.books) == "table" then
+                    for _j, m in ipairs(r.books) do
+                        if type(m) == "table" and m.source_kind == nil then m.source_kind = id end
+                    end
+                end
             end
             out[#out + 1] = r
         end
     end
     return out, (type(total) == "number") and total or nil
+end
+
+-- emptyText(id, source, drill) -> title, hint, loading for an empty level,
+-- or nil. loading: the level is on its way, not empty (drawn quietly).
+-- when the source has nothing to say (Bookshelf's own message then).
+function M.emptyText(id, source, drill)
+    local spec = M.get(id)
+    if not (spec and spec.empty) or not M.isAvailable(id) then return nil end
+    local ok, title, hint, extra = call(spec, "empty", source, drill)
+    if not ok or type(title) ~= "string" or title == "" then return nil end
+    local loading = type(extra) == "table" and extra.loading == true
+    return title, (type(hint) == "string" and hint ~= "") and hint or nil, loading
+end
+
+-- folderInfo(record, ctx) -> true when the record's source showed its own
+-- details for a long-pressed folder (folder_info).
+function M.folderInfo(record, ctx)
+    local spec = M.get(type(record) == "table" and record.source_kind or nil)
+    if not (spec and spec.folder_info) then return false end
+    local ok = call(spec, "folder_info", record, ctx)
+    return ok and true or false
 end
 
 -- drillFor(record) -> the drill entry for a folder record, or nil.
@@ -326,12 +417,42 @@ function M.isRemotePath(fp)
     return false
 end
 
+-- noPosition(record) -> true for an online book with no progress to show,
+-- so no progress bar or percentage (the top panel's progress line, a list
+-- row's bar): an OPDS catalogue entry (is_remote), or a registered source's
+-- book that is not on the device (a MangaDex chapter or volume not
+-- downloaded), whose book_pct is 0 or not known. One with progress above 0
+-- (read on the MangaDex account; an OPDS record that carries a percentage)
+-- shows it. A book on the device always keeps its bar, at 0% too.
+function M.noPosition(record)
+    if type(record) ~= "table" then return false end
+    local online = record.is_remote == true
+        or (not record.downloaded and M.isRemotePath(record.filepath))
+    if not online then return false end
+    return not ((tonumber(record.book_pct) or 0) > 0)
+end
+
 -- Change listeners, by name: the shelf rebuilds when a source says it has news.
 -- One slot per name, so a shelf widget made afresh replaces its predecessor's
 -- listener instead of piling up beside it.
 local _listeners = {}
+local _revisions = {}
+
+-- revision(id) -> a number that changes when this source has new records.
+-- A shelf tile can ask again for its count and covers without dropping the
+-- repository's groups for books on disk.
+function M.revision(id) return _revisions[id] or 0 end
+
 function M.onChanged(name, fn) _listeners[name] = fn end
+-- offChanged(name, fn): drop that listener, if it is still this one.
+function M.offChanged(name, fn) if fn and _listeners[name] == fn then _listeners[name] = nil end end
 function M.changed(id)
+    -- A change with no id reaches every registered source.
+    if id == nil then
+        for _i, kind in ipairs(_order) do _revisions[kind] = M.revision(kind) + 1 end
+    elseif _specs[id] then
+        _revisions[id] = M.revision(id) + 1
+    end
     for _name, fn in pairs(_listeners) do pcall(fn, id) end
 end
 
@@ -341,6 +462,20 @@ function M.pickerIds()
     local out = {}
     for _i, id in ipairs(_order) do
         if _specs[id].picker ~= false and M.isAvailable(id) then out[#out + 1] = id end
+    end
+    return out
+end
+
+-- searchAnywhereIds() -> ids that can search for a query from any shelf's
+-- library search (search_anywhere and its button text), and are available.
+function M.searchAnywhereIds()
+    local out = {}
+    for _i, id in ipairs(_order) do
+        local spec = _specs[id]
+        if type(spec.search_anywhere) == "function" and type(spec.search_anywhere_text) == "function"
+            and M.isAvailable(id) then
+            out[#out + 1] = id
+        end
     end
     return out
 end
@@ -392,6 +527,9 @@ end
 registerBuiltins()
 
 -- Tests only: back to the built-ins alone.
-function M._reset() _order, _specs = {}, {}; registerBuiltins() end
+function M._reset()
+    _order, _specs, _revisions = {}, {}, {}
+    registerBuiltins()
+end
 
 return M

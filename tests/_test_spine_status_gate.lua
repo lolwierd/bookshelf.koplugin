@@ -100,8 +100,9 @@ package.preload["lib/bookshelf_cover_progress"] = function()
         badgeSize      = function(n) return n end,
         glyphRenderedH = function() return 0 end,
         resolvedColors = function() return {} end,
-        decide         = function()
+        decide         = function(_book, surface)
             _G.__decide_calls = _G.__decide_calls + 1
+            _G.__decide_surface = surface
             return _G.__decide_result
         end,
     }
@@ -309,12 +310,80 @@ t.test("the series pill is gated on the same flag", function()
         "the series pill still renders on a face-out")
 end)
 
-t.test("the face-out tile asks for both pills to go", function()
+t.test("the face-out tile asks for both pills to go, except inside a box set", function()
     local src = assert(io.open("lib/bookshelf_spine_shelf.lua")):read("*a")
     local tile = src:match("CoverTile:new{(.-)}")
     assert(tile, "the face-out tile construction moved")
-    assert(tile:find("suppress_number_badges%s*=%s*true"),
+    -- Beside spines the pills go (the spines number the series). Inside a box
+    -- set every book faces out and the covers can be identical (a MangaDex
+    -- volume's chapters), so there, and only there, the number stays.
+    assert(tile:find("suppress_number_badges%s*=%s*not %(opts%.number_face_outs%s+or%s+opts%.face_out_numbers%)"),
         "the shelf stopped asking, so the pills are back")
+    local w = assert(io.open("lib/bookshelf_widget.lua")):read("*a")
+    assert(w:find("number_face_outs%s*=%s*self:_inBoxSet%(%)"),
+        "numbered face-outs are no longer limited to box sets")
+end)
+
+-- Issue 653: a reader can ask for the pill on face-outs beside spines too
+-- (Show series # > Show on books facing out). It then follows the spine
+-- shelf switch and the series # choice, Within series folder included.
+t.test("the face-out pill is the reader's choice beside spines (#653)", function()
+    local src = assert(io.open("lib/bookshelf_spine_shelf.lua")):read("*a")
+    local tile = src:match("CoverTile:new{(.-)}")
+    assert(tile:find('series_num_surface%s*=%s*opts%.face_out_numbers%s+and%s+"spines"'),
+        "a chosen face-out pill does not follow the spine shelf switch")
+    assert(tile:find("in_series%s*=%s*opts%.number_face_outs%s+and%s+true%s+or%s+opts%.in_series_view"),
+        "Within series folder never shows a face-out's pill")
+    local w = assert(io.open("lib/bookshelf_widget.lua")):read("*a")
+    assert(w:find("local fo_numbers%s*=%s*require%(\"lib/bookshelf_cover_marks\"%)%.faceOutSeriesNum%(%)")
+        and w:find("face_out_numbers%s*=%s*fo_numbers"),
+        "the row does not ask for the reader's face-out choice")
+    assert(w:find("local fo_series_view%s*=%s*fo_numbers and self:_spineInSeries%(%)")
+        and w:find("in_series_view%s*=%s*fo_series_view"),
+        "the row does not say whether it is a series view")
+    local sw = assert(io.open("lib/bookshelf_spine_widget.lua")):read("*a")
+    assert(sw:find("_showSeriesNum%(self%.in_series,%s*self%.series_num_surface%)"),
+        "the pill reads the covers switch on every surface")
+end)
+
+-- ── Per-surface switches (issue 597) ───────────────────────────────────────
+--
+-- The page pill on a face-out is now the reader's choice (Cover display >
+-- Page badge > Show on spine shelves, off until chosen), so the tile says
+-- which surface it is on and decide() answers for that surface. The series
+-- pill stays off a face-out: suppress_number_badges still asks for that.
+
+t.test("a tile on a spine shelf asks decide() about spine shelves", function()
+    ask{ show_progress = true, marks_surface = "spines" }
+    eq(_G.__decide_surface, "spines")
+    ask{ show_progress = true }
+    eq(_G.__decide_surface, nil, "every other tile asks about covers")
+end)
+
+t.test("on a spine shelf the page pill is the surface's decision", function()
+    local ind = ask{ show_progress = true, suppress_number_badges = true,
+                     marks_surface = "spines" }
+    eq(ind.page_count, true, "decide() said yes for spines and the tile overruled it")
+end)
+
+t.test("the face-out tile says it is on a spine shelf", function()
+    local src = assert(io.open("lib/bookshelf_spine_shelf.lua")):read("*a")
+    local tile = src:match("CoverTile:new{(.-)}")
+    assert(tile:find('marks_surface%s*=%s*"spines"'),
+        "a face-out no longer follows the spine shelf switches")
+end)
+
+t.test("the favourite badge follows its switch for the tile's surface", function()
+    local src = assert(io.open("lib/bookshelf_spine_widget.lua")):read("*a")
+    assert(src:find('Marks.shown("favorite", self.marks_surface)', 1, true),
+        "the favourite badge reads the covers setting on every surface")
+end)
+
+t.test("the series pill has a covers switch", function()
+    local src = assert(io.open("lib/bookshelf_spine_widget.lua")):read("*a")
+    local body = src:match("\nlocal function _showSeriesNum%(in_series, surface%)\n(.-)\nend\n")
+    assert(body and body:find('Marks.shown("series_num", surface or "covers")', 1, true),
+        "Show on covers does nothing for the series number")
 end)
 
 t.done()

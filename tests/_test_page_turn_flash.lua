@@ -18,6 +18,11 @@ local function load_due(opts)
         BookshelfWidget = BW,
         BookshelfSettings = { isTrue = function(k)
             return k == "shelf_full_refresh" and opts.on or false end },
+        -- Anti-ghosting: "auto" is what the old toggle on was.
+        AntiGhost = {
+            busting = function() return opts.bust and opts.eink ~= false or false end,
+            mode = function() return opts.bust and "ghostbusters" or (opts.on and "auto" or "off") end,
+        },
         Device = { hasEinkScreen = function() return opts.eink ~= false end },
         UIManager = { FULL_REFRESH_COUNT = opts.rate },
     }, { __index = _G })
@@ -35,6 +40,12 @@ end
 
 t.test("off by default: never flashes", function()
     assert(pattern(load_due{ on = false, rate = 1 }, 4) == "....")
+end)
+
+t.test("Ghostbusters flashes every turn, whatever KOReader's rate", function()
+    assert(pattern(load_due{ bust = true, rate = 0 }, 4) == "FFFF")
+    assert(pattern(load_due{ bust = true, rate = 6 }, 3) == "FFF")
+    assert(pattern(load_due{ bust = true, eink = false, rate = 1 }, 2) == "..", "e-ink only")
 end)
 
 t.test("Every page flashes every turn", function()
@@ -55,11 +66,14 @@ t.test("an LCD screen never flashes", function()
     assert(pattern(load_due{ on = true, rate = 1, eink = false }, 3) == "...")
 end)
 
-t.test("a page turn uses the mode it picked, and a flash skips the wipe", function()
+t.test("a page turn uses the mode it picked, and a flash is decided before the wipe", function()
     local swap = src:match("function BookshelfWidget:_swapShelvesInPlace%(%)(.-)\nend\n")
     assert(swap, "_swapShelvesInPlace moved")
     local due = swap:find("_wipe_dir and BookshelfWidget._pageTurnFlashDue()", 1, true)
-    local skip = swap:find("if flash then anim_steps = nil end", 1, true)
+    -- The flash rides on the animation: swept as the strong pass where the
+    -- panel has a sweep of its own, wiped with flashing strips elsewhere
+    -- (tests/_test_page_wipe_hardware.lua has that side).
+    local skip = swap:find("if flash then anim_steps = anim_steps and (PageWipe.resolveStrong() or anim_steps) end", 1, true)
     local wipe = swap:find("if anim_steps then", 1, true)
     assert(due and skip and wipe and due < skip and skip < wipe,
         "the flash decision must come before the wipe")

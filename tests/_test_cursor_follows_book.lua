@@ -30,9 +30,9 @@ local Shelf = {}
 do
     local src = io.open("lib/bookshelf_widget.lua"):read("a")
     for _i, name in ipairs({ "_setCursorToShow", "_maxCursor", "_clampCursor",
-                             "_syncPageFromCursor", "_setExpanded",
+                             "_syncPageFromCursor", "_pageEstimateView", "_setExpanded",
                              "onSwipeShelvesUp", "onBookshelfToggleHero",
-                             "_setSpineCursor", "_spineSkip",
+                             "_setSpineCursor", "_spineSkip", "_spineListKey", "_spineHist",
                              "_noteSpineRows" }) do
         local body = src:match("\nfunction BookshelfWidget:" .. name
                                .. "%((.-)%)\n(.-)\nend\n")
@@ -136,9 +136,10 @@ _G.UIManager          = { setDirty = function() end }
 _G.Gestures           = { on = function() return true end }
 _G.logger             = { dbg = function() end }
 _G._gettime           = function() return 0 end
-_G.BookshelfSettings  = { saved = {},
+_G.BookshelfSettings  = { saved = {}, flushes = 0,
                           save  = function(k, v) _G.BookshelfSettings.saved[k] = v end,
-                          flush = function() end }
+                          saveDeferred = function(k, v) _G.BookshelfSettings.saved[k] = v end,
+                          flush = function() _G.BookshelfSettings.flushes = _G.BookshelfSettings.flushes + 1 end }
 
 -- A shelf about to expand: _viewSize answers the size for the CURRENT state,
 -- the way the real one does, so the swipe sees the new size the moment the
@@ -156,7 +157,9 @@ local function expanding(collapsed_view, expanded_view, total_items, cursor)
         _markOpdsNav    = function() end,
         _clearDpadFocus = function() end,
         _rebuild        = function(self_) self_._rebuilt = true end,
+        _showLayoutChange = function() end,
         _isHeroSwipe    = function() return false end,
+        _scheduleNavFlush = function(self_) self_._nav_flush_scheduled = true end,
     }
     for k, fn in pairs(Shelf) do s[k] = fn end
     return s
@@ -201,6 +204,19 @@ t.test("the toggle-hero action expands the same way a swipe does", function()
         "the action did not persist the state it changed")
 end)
 
+t.test("expanding remembers the state without writing the settings file on the swipe", function()
+    -- The write rewrites the whole settings file: 128, 159 and 1116 ms on
+    -- three expands on a PW5, ahead of the rebuild, on every expand and
+    -- collapse. It waits for the nav state's own flush (a pause, suspend,
+    -- exit), as the page and the row count do.
+    _G.BookshelfSettings.saved, _G.BookshelfSettings.flushes = {}, 0
+    local s = expanding(4, 8, 100, 9)
+    s:onSwipeShelvesUp()
+    eq(_G.BookshelfSettings.saved.home_expanded, true, "the state is not remembered")
+    eq(_G.BookshelfSettings.flushes, 0, "the settings file was written on the swipe")
+    assert(s._nav_dirty and s._nav_flush_scheduled, "the state never reaches the file")
+end)
+
 -- ── Spine shelves: pages of no fixed size ──────────────────────────────────
 --
 -- Found on the maintainer's PW5 while testing the fix above: page 2 of a
@@ -227,7 +243,7 @@ local function spineShelf(rows, cursor, n)
         _cursor      = cursor,
         chip         = "all",
         _total_items = 243,
-        _spine_hist  = { { c = 1, s = 0 } },
+        _spine_hist  = { { c = 1, s = 0 } }, _spine_hist_key = "all|0",
         _spine_rows  = rows,
         _viewSize    = function() return 80 end,   -- a capacity ESTIMATE
         _nShelves    = function() return n or 2 end,
@@ -338,7 +354,7 @@ end)
 local function noted(plan, cursor, skip)
     local s = spineShelf(nil, cursor)
     s.chip = "all"
-    if skip then s._spine_skip, s._spine_skip_for = skip, cursor end
+    if skip then s:_setSpineCursor(cursor, skip) end
     s:_noteSpineRows(plan)
     return s._spine_rows
 end
@@ -385,6 +401,23 @@ end)
 t.test("every book on the page is mapped to its row", function()
     local r = noted(planOf({ { { 1, "/a" }, { 2, "/b" } }, { { 3, "/c" } } }), 35)
     eq(r.row_of["/a"], 1); eq(r.row_of["/b"], 1); eq(r.row_of["/c"], 2)
+end)
+
+t.test("every book of a stack is mapped to its row", function()
+    -- Lay flat: one entry holds a pile of books (entry.stack.books, bottom
+    -- first), its .book the top one. The keys step through the pile one book
+    -- at a time, so each needs its row, or the page's rows stop at the
+    -- stack's first book (_spineItemRows breaks at an unnoted one).
+    local p = planOf({ { { 1, "/a" } }, { { 4, "/d" } } })
+    local stack = { item_idx = 2, item_idx_last = 3, book = { filepath = "/top" },
+                    stack = { books = { { book = { filepath = "/low" } },
+                                        { book = { filepath = "/top" } } } } }
+    table.insert(p.entries, 2, stack)
+    p.rows = { { first = 1, last = 2 }, { first = 3, last = 3 } }
+    local r = noted(p, 35)
+    eq(r.row_of["/low"], 1, "a lower book of the stack has no row")
+    eq(r.row_of["/top"], 1)
+    eq(r.row_of["/d"], 2)
 end)
 
 t.done()

@@ -232,6 +232,72 @@ eq(Feed.mapEntries(navWithContent("<div><p>Summary:\nLong blurb</p></div>"), "ht
 eq(Feed.mapEntries(navWithContent(""), "http://h/opds/all", "k")
        .records[1].author, nil, "empty content -> no author")
 
+-- Issue 650: a link that opens a category list (an author, a series, a
+-- tag) stays a folder however few books it holds: an author with one book is
+-- still an author. calibre and Calibre-Web both say so in the link's path.
+-- calibre also states the count as plain-text content ("one book", "3
+-- books"), which is a count, not an author; it translates that text with the
+-- server's language, so its own entry ids ("calibre:category:...") let any
+-- short count through, with "1" when the wording has no digit.
+local function calibreNav(content, id, href)
+    return { feed = { entry = { {
+        title = "Ann Abbott", content = content, id = id,
+        link = { { type = "application/atom+xml;type=feed;profile=opds-catalog;kind=navigation",
+                   href = href or "/opds/category/617574686f7273/49313a617574686f7273?library_id=lib" } },
+    } } } }
+end
+local function navRec(content, id, href)
+    return Feed.mapEntries(calibreNav(content, id, href), "http://h/opds/navcatalog/x", "k").records[1]
+end
+do
+    local r = navRec("one book", "calibre:category:Ann Abbott")
+    eq(r.nav_item_count, 1, "calibre 'one book' is a count of 1")
+    eq(r.nav_keep_folder, true, "a calibre category link keeps the tile a folder")
+    eq(r.author, nil, "'one book' is not an author")
+    r = navRec("3 books", "calibre:category:Bob Abbott")
+    eq(r.nav_item_count, 3, "calibre 'N books' is a count")
+    eq(r.author, nil, "'3 books' is not an author")
+    r = navRec("12 books", nil, "/feeds/x")
+    eq(r.nav_item_count, 12, "'N books' reads as a count from any server")
+    eq(r.nav_keep_folder, nil, "but only a category link keeps the folder")
+    r = navRec("ein Buch", "calibre:category:Ann Abbott")
+    eq(r.nav_item_count, 1, "a translated calibre 'one book' counts 1")
+    eq(r.author, nil, "a translated count is not an author")
+    r = navRec("3 B\195\188cher", "calibre:category:Bob Abbott")
+    eq(r.nav_item_count, 3, "a translated calibre 'N books' keeps its number")
+    r = navRec("12 items", "calibre:category-group:authors:A",
+        "/opds/categorygroup/617574686f7273/41?library_id=lib")
+    eq(r.nav_keep_folder, true, "a calibre letter group stays a folder")
+    eq(r.nav_item_count, nil, "its '12 items' counts authors, so it is no book count")
+    eq(r.author, nil, "and no author")
+    r = navRec("Jean-Henri Fabre", "urn:gutenberg:1", "/ebooks/1.opds")
+    eq(r.nav_item_count, nil, "Gutenberg's author content is no count")
+    eq(r.nav_keep_folder, nil, "Gutenberg's one-book tiles may still flatten")
+    eq(r.author, "Jean-Henri Fabre", "and keep their author")
+    -- Calibre-Web (and its Automated fork) state no count at all: only the
+    -- link says it is a category.
+    for _, href in ipairs({ "/opds/author/12", "/opds/series/3", "/opds/category/7",
+                            "/opds/publisher/2", "/opds/language/1", "/opds/shelf/4",
+                            "/opds/author/letter/A",
+                            "https://h/calibre-web/opds/author/12" }) do
+        r = navRec(nil, "/opds/author/12", href)
+        eq(r.nav_keep_folder, true, "Calibre-Web " .. href .. " stays a folder")
+        eq(r.nav_item_count, nil, "with no count stated")
+    end
+    for _, href in ipairs({ "/opds/books/letter/A", "/opds/new", "/opds/author",
+                            "/authors/12", "/opds/authority/3" }) do
+        eq(navRec(nil, nil, href).nav_keep_folder, nil, href .. " is no category folder")
+    end
+    -- Read at use too: a row cached before the flag existed has only its link.
+    eq(Feed.keepsFolder({ opds = { feed_url = "http://h/opds/author/12" } }), true,
+        "an unflagged category row keeps its folder")
+    eq(Feed.keepsFolder({ nav_keep_folder = true, opds = { feed_url = "/x" } }), true,
+        "the stored flag counts")
+    eq(Feed.keepsFolder({ opds = { feed_url = "http://h/ebooks/1.opds" } }), nil,
+        "a per-work folder may flatten")
+    eq(Feed.keepsFolder(nil), nil, "no record, no folder")
+end
+
 -- tiny inline data: thumbnails (Gutenberg's per-tile placeholder glyph) are
 -- dropped so the tile shows a clean placeholder; large inline covers and http
 -- links are kept.
@@ -263,6 +329,42 @@ eq(Feed.summaryText("<div><p>This edition has images.</p><p>\nTitle:\nFoo\n</p>"
 eq(Feed.summaryText("A plain description with no headings."),
    "A plain description with no headings.", "summaryText passes plain text through")
 eq(Feed.summaryText(nil), nil, "summaryText tolerates nil")
+
+-- Kavita: <content> is only the MIME type, the blurb is in <summary> behind a
+-- "File Type: ... Summary:" prefix. The MIME type must not become the description.
+local KAVITA_SUMMARY = "File Type: x-cbz - 45.46 MB Summary: It's 1985, and things are fine."
+eq(Feed.summaryText("application/x-cbz"), nil, "summaryText drops a bare MIME type")
+eq(Feed.summaryText("  application/x-cbz\n"), nil, "summaryText drops a padded MIME type")
+eq(Feed.summaryText("Not a type: a/b is mentioned"), "Not a type: a/b is mentioned",
+   "summaryText keeps text that merely contains a slash")
+eq(Feed.summaryText(KAVITA_SUMMARY), "It's 1985, and things are fine.",
+   "summaryText strips Kavita's File Type prefix")
+eq(Feed.summaryText("File Type: x-cbz - 45.46 MB Summary: "), nil,
+   "summaryText: Kavita prefix with no blurb is no description")
+eq(Feed.summaryText("File Type: cbz - 45.46 MB"), nil,
+   "summaryText: Kavita's no-summary form (no Summary:) is no description")
+eq(Feed.summaryText("File Type: cbz - 45.46 MB "), nil,
+   "summaryText: Kavita's no-summary form with trailing space is no description")
+eq(Feed.summaryText("File Type: epub - 1 MB Summary: <p>First para.</p><p>Second.</p>"),
+   "<p>First para.</p><p>Second.</p>",
+   "summaryText keeps a Kavita blurb's HTML whole (not cut at the first paragraph)")
+eq(Feed.entryBlurb({ content = "A summary.", summary = "S" }), "A summary.",
+   "entryBlurb prefers a real <content>")
+eq(Feed.entryBlurb({ content = "application/x-cbz", summary = "S" }), "S",
+   "entryBlurb skips a MIME <content> for <summary>")
+eq(Feed.entryBlurb({ summary = "S" }), "S", "entryBlurb falls back to <summary>")
+eq(Feed.entryBlurb({ content = "application/x-cbz" }), nil,
+   "entryBlurb: a lone MIME <content> is no description")
+do
+    local r = Feed.mapEntries({ feed = { entry = { {
+        title = "Friend of the Devil", author = { name = "Ed Brubaker" },
+        content = "application/x-cbz", summary = KAVITA_SUMMARY, id = "20",
+        link = { { rel = "http://opds-spec.org/acquisition/open-access",
+                   type = "application/x-cbz", href = "/dl/20.cbz" } },
+    } } } }, "http://h/opds/all", "k")
+    eq(r.records[1].opds.summary, "It's 1985, and things are fine.",
+       "a Kavita entry's saved description is the blurb, not the MIME type")
+end
 
 -- Calibre-Web (issue 490): its content block opens with a metadata header --
 -- RATING / TAGS / SERIES and custom columns, one "LABEL: value<br />" line
@@ -588,6 +690,49 @@ eq(Feed.substituteQuery("http://h/opds/catalog?type=search{&query}", "foo"),
 eq(Feed.substituteQuery("http://h/opds/catalog?type=search{&query,page}", "foo"),
     "http://h/opds/catalog?type=search&query=foo",
     "substituteQuery: multi-var {&query,page} continuation keeps only the first name")
+
+-- RFC 6570 simple expansion, the bare "{query}" form (#636). calibre 9.18+
+-- serves OPDS 2.0 at /opds and its search link is
+-- search_url(url_for, '{query}') = "/opds/search/{query}?library_id=<lib>".
+-- Dropping the placeholder fetched "/opds/search/", which calibre answers with
+-- the whole library sorted by title.
+eq(Feed.substituteQuery("http://h:8080/opds/search/{query}?library_id=Calibre_Library", "dune messiah"),
+    "http://h:8080/opds/search/dune%20messiah?library_id=Calibre_Library",
+    "substituteQuery: RFC6570 level-1 {query} (calibre OPDS 2.0) carries the query, space as %20")
+-- calibre reads the path segment with unquote_plus, so a literal "+" has to
+-- go as %2B or it comes back as a space.
+eq(Feed.substituteQuery("http://h/opds/search/{query}?library_id=L", "C++"),
+    "http://h/opds/search/C%2B%2B?library_id=L",
+    "substituteQuery: {query} encodes a literal + as %2B")
+eq(Feed.substituteQuery("http://h/opds/search/{query}?library_id=L", "anathém"),
+    "http://h/opds/search/anath%C3%A9m?library_id=L",
+    "substituteQuery: {query} percent-encodes non-ASCII byte-wise")
+eq(Feed.substituteQuery("http://h/s/{query,page}", "x"),
+    "http://h/s/x", "substituteQuery: level-3 simple {query,page} keeps only the query")
+-- "{query?}" (OSD's optional form of the same name) now gets the text too,
+-- on purpose: before #636 the optional-parameter strip removed it.
+eq(Feed.substituteQuery("http://h/s/{query?}", "x"),
+    "http://h/s/x", "substituteQuery: {query?} takes the query")
+-- Only the name "query" takes the text: other simple variables still fall to
+-- the strips, never handed the search term.
+eq(Feed.substituteQuery("http://h/s?q={searchTerms}&p={startPage}", "x"),
+    "http://h/s?q=x&p=", "substituteQuery: OSD {startPage} stripped, not given the query")
+eq(Feed.substituteQuery("http://h/s/{q}", "x"),
+    "http://h/s/", "substituteQuery: simple {q} is not given the query")
+eq(Feed.substituteQuery("http://h/s/{queryString}", "x"),
+    "http://h/s/", "substituteQuery: {queryString} is not mistaken for {query}")
+do
+    local cal = Feed.mapEntries({ is_opds2 = true, metadata = { title = "calibre" },
+        links = {
+            { href = "/opds?library_id=Calibre_Library", rel = "self", type = "application/opds+json" },
+            { href = "/opds/search/{query}?library_id=Calibre_Library", rel = "search",
+              templated = true, type = "application/opds+json" },
+        } }, "http://h:8080/opds", "s1")
+    eq(cal.search and cal.search.type, "template", "calibre OPDS 2.0 search link captured as a template")
+    eq(cal.search and Feed.substituteQuery(cal.search.href, "dune"),
+        "http://h:8080/opds/search/dune?library_id=Calibre_Library",
+        "calibre OPDS 2.0 search: captured link + substitution reach /opds/search/<term>")
+end
 
 -- catch-all: a template operator/shape none of the above patterns recognise
 -- is dropped whole rather than left in the URL as literal braces.
@@ -1182,7 +1327,7 @@ do
        "anything else still reports what the server said")
 
     -- and the widget has to speak it, at both sites that translate an err
-    local wsrc = io.open("lib/bookshelf_widget.lua"):read("a")
+    local wsrc = io.open("lib/bookshelf_widget_opds.lua"):read("a")
     -- Count the MESSAGE, not the comparison: the pool worker tests the same
     -- err string for a different purpose (deciding to back off), so counting
     -- `err == "ratelimited"` catches that too and means nothing.

@@ -53,7 +53,12 @@ end)
 t.test("Shelf order keeps the shelf's fetch cache; a change to the shelf drops it", function()
     local wsrc = io.open("lib/bookshelf_widget.lua"):read("*a")
     local ace = wsrc:match("\n(function BookshelfWidget:_afterChipEdit%(info%).-\nend)\n")
-    assert(ace and ace:find("if not info or info.fetch_changed or info.source_changed then", 1, true),
+    -- Issue 658: a change to the shelf expires the list (fetched again, the
+    -- page on screen keeping its ornament deal); another source drops it.
+    assert(ace and ace:find("elseif info.fetch_changed then", 1, true)
+        and ace:find("c.at = -math.huge", 1, true),
+        "a change to the shelf keeps a stale list")
+    assert(ace:find("if not info or info.source_changed then", 1, true),
         "the fetch cache goes on every change")
     assert(body(src, "local function commit("):find("owed_info.fetch_changed = true", 1, true), "a shelf change keeps a stale cache")
     assert(body(src, "local function onArranged()"):find("owed_info.fetch_changed = true", 1, true),
@@ -141,7 +146,7 @@ t.test("on spines, Modules is a page of the shelf's modules", function()
     local src = io.open("lib/bookshelf_chip_editor.lua"):read("*a")
     assert(src:find("if n_mods > 0 and opts.bw:_isSpineMode() then return modulesPage() end", 1, true),
         "Modules on a spines shelf opens nothing")
-    assert(src:find("opts.bw:_spineModuleMenu(m)", 1, true), "a module's row does not open its menu")
+    assert(src:find("opts.bw:_spineModuleMenu(m, { show = true })", 1, true), "a module's row does not open its menu")
 end)
 
 t.done()
